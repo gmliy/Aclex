@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <style>
+    .bg { fill: #ffffff; }
+    .line { stroke: #000000; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #141414; }
+      .line { stroke: #ffffff; }
+    }
+  </style>
+  <rect class="bg" width="512" height="512" rx="112"/>
+  <path class="line" fill="none" stroke-width="10" stroke-linejoin="round" stroke-linecap="round" d="M58 242 L454 107 M58 242 L253 231 L454 107 M58 242 L151 296 L253 231 M151 296 L177 405 L194 324 L324 399 M177 405 L245 351 M454 107 L194 324 M253 231 L258 271 M273 262 L324 399 L454 107"/>
+</svg>

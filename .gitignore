@@ -1,0 +1,68 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+.env.local
+.env.*.local
+.env.bak*
+.env.tmp
+*.cookie
+*.cookies
+cookies.txt
+*.pem
+*.key
+
+# Local Agent & Scratch Files
+.agents/
+*.zip
+
+# Node / Next.js
+node_modules/
+*.tsbuildinfo
+apps/web/.next/
+apps/web/out/
+npm-debug.log*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Go
+bin/
+*.exe
+*.test
+*.out
+coverage.out
+
+# Runtime Storage & Data
+storage/tmp/*
+storage/videos/*
+storage/images/*
+storage/audio/*
+storage/recordings/*
+storage/covers/*
+storage/subtitles/*
+!storage/**/.gitkeep
+backups/
+pgdata/
+redisdata/
+
+# IDE & OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.log
+
+# Generated site icons (apps/web/scripts/generate-icons.py)
+apps/web/public/apple-touch-icon.png
+apps/web/public/icon-192.png
+apps/web/public/icon-512.png
+apps/web/public/favicon.ico
+apps/web/public/aclex-apple-touch-icon.png
+apps/web/public/aclex-icon-192.png
+apps/web/public/aclex-icon-512.png
+apps/web/public/aclex-favicon.ico

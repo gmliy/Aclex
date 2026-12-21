@@ -1,0 +1,16 @@
+name: 功能建议
+description: 希望 Aclex 增加或改进的功能
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 想要什么功能
+      description: 说清楚使用场景，越具体越容易判断要不要做。
+    validations:
+      required: true
+  - type: textarea
+    id: alternative
+    attributes:
+      label: 现在怎么凑合（可选）
+      description: 目前有没有替代办法，不方便在哪里。

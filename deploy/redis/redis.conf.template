@@ -1,0 +1,22 @@
+# Aclex Redis configuration template.
+#
+# The redis container's entrypoint renders this file (mounted read-only)
+# into /tmp/redis.conf with sed, substituting __REDIS_PASSWORD__ from the
+# REDIS_PASSWORD environment variable, then execs redis-server on it. The
+# rendered file exists only inside the container; the final redis-server
+# process cmdline (what ps/docker-top shows) carries no password.
+#
+# Do NOT commit a rendered copy with the real password; only this
+# template (with the __REDIS_PASSWORD__ placeholder) is in git. The
+# api/parser/recorder containers keep using REDIS_URL
+# (redis://:${REDIS_PASSWORD}@redis:6379/0) and are unaffected.
+
+bind 0.0.0.0
+protected-mode yes
+port 6379
+
+# Persisted data (AOF), same as the previous --appendonly yes flag.
+appendonly yes
+
+# Auth: requirepass, substituted by the container entrypoint at start.
+requirepass __REDIS_PASSWORD__

@@ -1,0 +1,798 @@
+from __future__ import annotations
+
+import json
+import logging
+import mimetypes
+import os
+import re
+import shutil
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+import signal
+import socket
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import httpx
+import redis
+
+from app.ffmpeg_ops import (
+    IMAGE_EXTENSIONS,
+    SIDECAR_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    extract_thumbnail,
+    merge_ts_segments,
+    verify_integrity,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [media-worker] %(message)s")
+logger = logging.getLogger("aclex.media_worker")
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+API_INTERNAL_URL = os.getenv("API_INTERNAL_URL", "http://localhost:8080").rstrip("/")
+INTERNAL_SERVICE_TOKEN = os.getenv("INTERNAL_SERVICE_TOKEN", "dev_internal_token_replace_me")
+STORAGE_ROOT = Path(os.getenv("STORAGE_ROOT", "./storage")).resolve()
+def _env_int(key: str, default: int, minimum: Optional[int] = None) -> int:
+    raw = (os.getenv(key) or "").strip()
+    try:
+        val = int(raw) if raw else default
+    except ValueError:
+        val = default
+    if minimum is not None and val < minimum:
+        val = minimum
+    return val
+
+
+MEDIA_WORKER_CONCURRENCY = _env_int("MEDIA_WORKER_CONCURRENCY", 2, minimum=1)
+APP_VERSION = os.getenv("APP_VERSION", "0.1.0")
+WORKER_ID = f"media-worker-{socket.gethostname()}"
+
+_active_lock = threading.Lock()
+_active_tasks = 0
+_dynamic_limit = MEDIA_WORKER_CONCURRENCY
+_MAX_DYNAMIC_LIMIT = 32
+
+
+def _effective_limit(value: int) -> int:
+    """0/missing heartbeat limit means the configured default, not unlimited."""
+    if value <= 0:
+        return MEDIA_WORKER_CONCURRENCY
+    return min(value, _MAX_DYNAMIC_LIMIT)
+_shutdown_event = threading.Event()
+_http_client = httpx.Client(timeout=10.0)
+
+SENSITIVE_QUERY_KEYS = {
+    "token",
+    "access_token",
+    "auth",
+    "auth_key",
+    "key",
+    "api_key",
+    "apikey",
+    "sig",
+    "signature",
+    "sign",
+    "cookie",
+    "cookies",
+    "session",
+    "sessdata",
+    "bili_jct",
+    "password",
+    "passwd",
+    "secret",
+    "x-amz-signature",
+    "x-amz-security-token",
+    "x-amz-credential",
+    "x-goog-signature",
+    "x-goog-credential",
+    "policy",
+    "sessionid",
+    "ticket",
+    "hdnea",
+    "hdnts",
+    "wssecret",
+    "wsts",
+    "awsaccesskeyid",
+    "googleaccessid",
+    "key-pair-id",
+}
+_SENSITIVE_KEY_SUBSTRINGS = (
+    "token", "secret", "signature", "password", "passwd", "credential",
+    "api_key", "apikey", "access_key", "private_key", "sessdata",
+    "sessionid", "x-amz-", "x-goog-",
+)
+
+
+def _is_sensitive_query_key(key: str) -> bool:
+    k = (key or "").strip().lower()
+    return k in SENSITIVE_QUERY_KEYS or any(sub in k for sub in _SENSITIVE_KEY_SUBSTRINGS)
+_URL_RE = re.compile(r"""https?://[^\s'"<>]+""", re.IGNORECASE)
+_BEARER_RE = re.compile(r"""(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,;'"]+""")
+_HEADER_SECRET_RE = re.compile(r"(?i)((?:x-internal-token|cookie|set-cookie)\s*[:=]\s*)[^\r\n]+")
+
+
+def _redact_url(raw_url: str) -> str:
+    try:
+        parsed = urlparse(raw_url)
+    except ValueError:
+        return "[invalid-url]"
+    if not parsed.scheme or not parsed.netloc:
+        return raw_url
+    netloc = parsed.netloc
+    if "@" in netloc:
+        _, host_part = netloc.rsplit("@", 1)
+        netloc = f"***@{host_part}"
+    query = parsed.query
+    if query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        redacted_pairs = [
+            (k, "[REDACTED]" if _is_sensitive_query_key(k) else v)
+            for k, v in pairs
+        ]
+        query = urlencode(redacted_pairs, doseq=True)
+    return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, query, ""))
+
+
+def _redact_text(text: Any) -> str:
+    s = str(text or "")
+    s = _URL_RE.sub(lambda m: _redact_url(m.group(0)), s)
+    s = _BEARER_RE.sub(r"\1[REDACTED]", s)
+    s = _HEADER_SECRET_RE.sub(r"\1[REDACTED]", s)
+    return s
+
+
+def _adjust_active(delta: int) -> None:
+    global _active_tasks
+    with _active_lock:
+        _active_tasks = max(0, _active_tasks + delta)
+
+
+def _get_active() -> int:
+    with _active_lock:
+        return _active_tasks
+
+
+def _headers() -> Dict[str, str]:
+    return {"X-Internal-Token": INTERNAL_SERVICE_TOKEN, "Content-Type": "application/json"}
+
+
+def _ensure_within_dir(path: Path, target_dir: Path) -> Path:
+    resolved_dir = target_dir.resolve()
+    resolved_path = path.resolve()
+    if resolved_path == resolved_dir or not resolved_path.is_relative_to(resolved_dir):
+        raise ValueError(f"output path escapes target directory: {path.name}")
+    return path
+
+
+def _heartbeat() -> None:
+    global _dynamic_limit
+    try:
+        active = _get_active()
+        resp = _http_client.post(
+            f"{API_INTERNAL_URL}/api/v1/internal/workers/heartbeat",
+            headers=_headers(),
+            json={
+                "id": WORKER_ID,
+                "worker_type": "media-worker",
+                "hostname": socket.gethostname(),
+                "version": APP_VERSION,
+                "status": "busy" if active > 0 else "online",
+                "active_tasks": active,
+                "max_concurrency": _dynamic_limit,
+                "capabilities": {"ffmpeg": shutil.which("ffmpeg") is not None, "ffprobe": shutil.which("ffprobe") is not None},
+            },
+            timeout=5.0,
+        )
+        if resp.status_code == 200:
+            limits = ((resp.json() or {}).get("data") or {}).get("limits") or {}
+            if "media_worker" in limits:
+                _dynamic_limit = _effective_limit(int(limits["media_worker"]))
+    except Exception:
+        pass
+
+
+def _register_media(payload: Dict[str, Any]) -> str:
+    resp = _http_client.post(
+        f"{API_INTERNAL_URL}/api/v1/internal/media",
+        headers=_headers(),
+        json=payload,
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    body = resp.json()
+    data = body.get("data") if isinstance(body, dict) else {}
+    return str(data.get("id") or "") if isinstance(data, dict) else ""
+
+
+def _update_recording(session_id: str, payload: Dict[str, Any]) -> None:
+    try:
+        resp = _http_client.patch(
+            f"{API_INTERNAL_URL}/api/v1/internal/recordings/{session_id}",
+            headers=_headers(),
+            json=payload,
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+    except Exception as exc:
+        logger.warning("failed to update recording session %s: %s", session_id, _redact_text(exc))
+
+
+def _is_safe_temp_dir(temp_dir: Path) -> bool:
+    try:
+        if not str(temp_dir) or temp_dir.is_symlink() or not temp_dir.exists() or not temp_dir.is_dir():
+            return False
+        tmp_root = (STORAGE_ROOT / "tmp").resolve()
+        resolved = temp_dir.resolve()
+        return resolved != tmp_root and resolved.is_relative_to(tmp_root)
+    except (OSError, ValueError):
+        return False
+
+
+def _is_safe_temp_file(file_path: Path) -> bool:
+    try:
+        if not str(file_path) or file_path.is_symlink() or not file_path.exists() or not file_path.is_file():
+            return False
+        tmp_root = (STORAGE_ROOT / "tmp").resolve()
+        resolved = file_path.resolve()
+        return resolved != tmp_root and resolved.is_relative_to(tmp_root)
+    except (OSError, ValueError):
+        return False
+
+
+def _unique_dest_path(dest_dir: Path, safe_name: str) -> Path:
+    candidate = dest_dir / safe_name
+    if not candidate.exists():
+        return candidate
+    stem = Path(safe_name).stem
+    suffix = Path(safe_name).suffix
+    counter = 1
+    while True:
+        candidate = dest_dir / f"{stem}_{counter}{suffix}"
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
+def _reserve_dest_path(dest_dir: Path, safe_name: str) -> Path:
+    """Atomically claim a destination name with an O_EXCL placeholder.
+
+    _unique_dest_path alone is check-then-act: two concurrent finalizes
+    could pick the same name and the later move/ffmpeg -y would overwrite
+    the earlier file. The placeholder holds the name until the real file
+    replaces it (move/ffmpeg overwrite the placeholder itself).
+    """
+    stem = Path(safe_name).stem
+    suffix = Path(safe_name).suffix
+    counter = 0
+    while True:
+        name = safe_name if counter == 0 else f"{stem}_{counter}{suffix}"
+        candidate = dest_dir / name
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            counter += 1
+            continue
+        os.close(fd)
+        return candidate
+
+
+def _try_extract_cover(video_path: Path, cover_stem: str) -> Optional[str]:
+    try:
+        covers_dir = STORAGE_ROOT / "covers"
+        covers_dir.mkdir(parents=True, exist_ok=True)
+        thumb_path = _reserve_dest_path(covers_dir, f"{cover_stem}_thumb.jpg")
+        _ensure_within_dir(thumb_path, covers_dir)
+        extracted = extract_thumbnail(video_path, thumb_path)
+        if extracted is not None and extracted.exists() and extracted.stat().st_size > 0:
+            return f"covers/{thumb_path.name}"
+        thumb_path.unlink(missing_ok=True)
+    except Exception as exc:
+        logger.debug("thumbnail extraction skipped for %s: %s", video_path.name, _redact_text(exc))
+    return None
+
+
+def _is_task_cancelled(rdb: Optional[redis.Redis], task_id: str) -> bool:
+    if rdb is None:
+        return False
+    try:
+        return rdb.get(f"aclex:control:{task_id}") == "cancel"
+    except Exception:
+        return False
+
+
+def _finalize_download(job: Dict[str, Any], rdb: Optional[redis.Redis] = None) -> None:
+    task_id = str(job["task_id"])
+    uuid.UUID(task_id)
+    user_id = job["user_id"]
+    media_kind = str(job.get("media_kind") or "video").strip() or "video"
+    base_folder = {"video": "videos", "image": "images", "gallery": "images", "audio": "audio"}.get(media_kind, "videos")
+    temp_dir = Path(job.get("temp_dir") or "")
+
+    primary_rel: Optional[str] = None
+    downloaded_cover_rel: Optional[str] = None
+    all_ok = True
+    cancelled_mid_postprocess = False
+    move_failed = False
+    task_patched = False
+    try:
+        if _is_task_cancelled(rdb, task_id):
+            logger.info("download task %s was cancelled before postprocess; skipping registration", task_id)
+            return
+        raw_files_val = job.get("files")
+        raw_files: List[str] = [f for f in raw_files_val if isinstance(f, str) and f.strip()] if isinstance(raw_files_val, list) else []
+        if media_kind in ("video", "audio"):
+            # Process downloaded cover images before primary video/audio so videos can reuse them.
+            raw_files.sort(key=lambda f: 0 if Path(f).suffix.lower() in IMAGE_EXTENSIONS else 1)
+
+        verified_entries: List[tuple[Path, Dict[str, Any], str, str, str]] = []
+        has_verified_primary = False
+        for raw_file in raw_files:
+            src = Path(raw_file)
+            if not _is_safe_temp_file(src):
+                logger.warning("skipping unsafe or missing file path for download task %s: %s", task_id, raw_file)
+                all_ok = False
+                continue
+            check = verify_integrity(src)
+            if not check.get("verified"):
+                all_ok = False
+                continue
+
+            ext = src.suffix.lower()
+            file_media_type = "image" if media_kind == "gallery" else media_kind
+            file_source_type = "download"
+            folder = base_folder
+            if media_kind in ("video", "audio") and ext in IMAGE_EXTENSIONS:
+                file_media_type = "cover"
+                file_source_type = "cover"
+                folder = "covers"
+            elif ext in SIDECAR_EXTENSIONS:
+                file_media_type = "subtitle"
+                file_source_type = "subtitle"
+                folder = "subtitles"
+            elif media_kind in ("image", "gallery") and ext in VIDEO_EXTENSIONS:
+                file_media_type = "video"
+                folder = "videos"
+            if file_source_type == "download":
+                has_verified_primary = True
+            verified_entries.append((src, check, file_media_type, file_source_type, folder))
+
+        for src, check, file_media_type, file_source_type, folder in (verified_entries if has_verified_primary else []):
+            if _is_task_cancelled(rdb, task_id):
+                logger.info("download task %s cancelled during postprocess; aborting remaining files", task_id)
+                cancelled_mid_postprocess = True
+                break
+            dest_dir = STORAGE_ROOT / folder
+            safe_name = f"{task_id[:8]}_{src.name}"
+            dest: Optional[Path] = None
+            try:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = _reserve_dest_path(dest_dir, safe_name)
+                _ensure_within_dir(dest, dest_dir)
+                shutil.move(str(src), str(dest))
+            except Exception as exc:
+                # Landing failure (disk full, permission, cross-device
+                # error) must not kill the whole finalize and leave the
+                # task stuck in "running": mark this file failed, keep
+                # the temp dir for inspection/retry, finish the rest and
+                # still patch the task to a terminal state below.
+                logger.error(
+                    "failed to land file %s for download task %s: %s",
+                    src.name, task_id, _redact_text(exc),
+                )
+                if dest is not None:
+                    dest.unlink(missing_ok=True)
+                all_ok = False
+                move_failed = True
+                continue
+            rel_path = f"{folder}/{dest.name}"
+            mime, _ = mimetypes.guess_type(str(dest))
+
+            cover_rel: Optional[str] = None
+            extracted_cover_rel: Optional[str] = None
+            if file_media_type == "video":
+                if downloaded_cover_rel:
+                    cover_rel = downloaded_cover_rel
+                else:
+                    extracted_cover_rel = _try_extract_cover(dest, dest.stem)
+                    cover_rel = extracted_cover_rel
+
+            try:
+                payload: Dict[str, Any] = {
+                    "user_id": user_id,
+                    "media_type": file_media_type,
+                    "source_type": file_source_type,
+                    "source_task_id": task_id,
+                    "platform_code": job.get("platform_code"),
+                    "source_url": job.get("source_url"),
+                    "title": src.stem,
+                    "file_name": dest.name,
+                    "storage_path": rel_path,
+                    "mime_type": mime,
+                    "file_ext": dest.suffix.lstrip("."),
+                    "file_size_bytes": check.get("size_bytes", 0),
+                    "sha256_hash": check.get("sha256"),
+                    "width": check.get("width"),
+                    "height": check.get("height"),
+                    "duration_seconds": check.get("duration_seconds"),
+                    "integrity_status": "verified",
+                }
+                if cover_rel:
+                    payload["cover_path"] = cover_rel
+                _register_media(payload)
+                if file_source_type == "cover" and downloaded_cover_rel is None:
+                    downloaded_cover_rel = rel_path
+                elif file_source_type == "download":
+                    primary_rel = rel_path
+            except httpx.HTTPStatusError as exc:
+                dest.unlink(missing_ok=True)
+                if extracted_cover_rel:
+                    (STORAGE_ROOT / extracted_cover_rel).unlink(missing_ok=True)
+                if exc.response is not None and exc.response.status_code == 404:
+                    logger.info("download task %s was cancelled or deleted during postprocess; cleaned up %s", task_id, rel_path)
+                    cancelled_mid_postprocess = True
+                    break
+                logger.error("failed to register media file %s: %s", rel_path, _redact_text(exc))
+                all_ok = False
+            except Exception as exc:
+                logger.error("failed to register media file %s: %s", rel_path, _redact_text(exc))
+                dest.unlink(missing_ok=True)
+                if extracted_cover_rel:
+                    (STORAGE_ROOT / extracted_cover_rel).unlink(missing_ok=True)
+                all_ok = False
+
+        if cancelled_mid_postprocess:
+            return
+
+        patch_body: Dict[str, Any] = {
+            "status": "completed" if primary_rel else "failed",
+            "progress": 100.0 if primary_rel else 0.0,
+            "output_path": primary_rel,
+            "integrity_verified": all_ok and primary_rel is not None,
+        }
+        if job.get("platform_code"):
+            patch_body["platform_code"] = job.get("platform_code")
+        if job.get("title"):
+            patch_body["title"] = str(job.get("title"))[:300]
+        if not primary_rel:
+            patch_body["error_message"] = "downloaded files failed integrity verification or media registration"
+        try:
+            resp = _http_client.patch(
+                f"{API_INTERNAL_URL}/api/v1/internal/download-tasks/{task_id}",
+                headers=_headers(),
+                json=patch_body,
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            task_patched = True
+        except Exception as exc:
+            logger.error("failed to patch download task %s: %s", task_id, _redact_text(exc))
+    except Exception as exc:
+        # Unexpected finalize failure: still try to move the task to a
+        # terminal state instead of leaving it running forever.
+        logger.error("download finalize failed for task %s: %s", task_id, _redact_text(exc))
+        if not task_patched and not cancelled_mid_postprocess:
+            try:
+                resp = _http_client.patch(
+                    f"{API_INTERNAL_URL}/api/v1/internal/download-tasks/{task_id}",
+                    headers=_headers(),
+                    json={
+                        "status": "completed" if primary_rel else "failed",
+                        "progress": 100.0 if primary_rel else 0.0,
+                        "output_path": primary_rel,
+                        "integrity_verified": False,
+                        "error_message": f"media postprocess failed: {_redact_text(exc)[:400]}",
+                    },
+                    timeout=10.0,
+                )
+                resp.raise_for_status()
+            except Exception as patch_exc:
+                logger.error("failed to patch download task %s: %s", task_id, _redact_text(patch_exc))
+    finally:
+        # Keep the temp dir when a landing failure left source files in it
+        # (scheduler orphan cleanup reclaims it for terminal tasks).
+        if not move_failed and _is_safe_temp_dir(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+RECORDING_MIME_TYPES = {
+    "mp4": "video/mp4",
+    "mkv": "video/x-matroska",
+    "ts": "video/mp2t",
+}
+
+PLATFORM_LABELS = {
+    "douyin": "抖音",
+    "kuaishou": "快手",
+    "bilibili": "Bilibili",
+    "twitch": "Twitch",
+    "youtube": "YouTube",
+    "yy": "YY",
+    "douyu": "斗鱼",
+    "netease_cc": "网易CC",
+    "longzhu": "龙珠",
+    "soop": "SOOP",
+    "pandatv": "PandaTV",
+    "inke": "映客",
+    "huajiao": "花椒",
+    "v6cn": "六间房",
+    "jiuxiu": "九秀",
+}
+
+
+def _get_recording_meta(session_id: str) -> Dict[str, str]:
+    try:
+        safe_id = str(uuid.UUID(session_id))
+        resp = _http_client.get(
+            f"{API_INTERNAL_URL}/api/v1/internal/recordings/{safe_id}/meta",
+            headers=_headers(),
+            timeout=5.0,
+        )
+        if resp.status_code == 200:
+            data = (resp.json() or {}).get("data") or {}
+            return {
+                "streamer_name": str(data.get("streamer_name") or "").strip(),
+                "stream_title": str(data.get("stream_title") or "").strip(),
+            }
+    except Exception as exc:
+        logger.warning("failed to fetch recording meta for %s: %s", session_id, _redact_text(exc))
+    return {}
+
+
+def _finalize_recording(job: Dict[str, Any]) -> None:
+    session_id = str(job["session_id"])
+    uuid.UUID(session_id)
+    user_id = job["user_id"]
+    temp_dir = Path(job.get("temp_dir") or "")
+    if not _is_safe_temp_dir(temp_dir):
+        logger.warning("Rejected unsafe or missing temp_dir for recording session %s: %s", session_id, temp_dir)
+        _update_recording(
+            session_id,
+            {
+                "status": "failed",
+                "integrity_verified": False,
+                "error_message": "invalid or missing recording temp_dir",
+            },
+        )
+        return
+
+    try:
+        segments = sorted(p for p in temp_dir.glob("*.ts") if not p.is_symlink() and p.is_file())
+        if not segments:
+            logger.warning("No TS segments found for recording session %s", session_id)
+            _update_recording(
+                session_id,
+                {
+                    "status": "failed",
+                    "integrity_verified": False,
+                    "error_message": "no TS segments found for recording session",
+                },
+            )
+            return
+
+        requested_fmt = str(job.get("output_format") or "mp4").strip().lower().lstrip(".")
+        out_ext = requested_fmt if requested_fmt in RECORDING_MIME_TYPES else "mp4"
+        dest_dir = STORAGE_ROOT / "recordings"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        cst_now = datetime.now(timezone(timedelta(hours=8)))
+        ts_file = cst_now.strftime("%Y-%m-%d-%H-%M")
+        streamer_name = str(job.get("streamer_name") or "").strip()
+        raw_title = str(job.get("stream_title") or "").strip()
+        if not streamer_name:
+            meta = _get_recording_meta(session_id)
+            streamer_name = meta.get("streamer_name") or ""
+            if not raw_title:
+                raw_title = meta.get("stream_title") or ""
+        display_name = streamer_name or raw_title or f"Live_{session_id[:8]}"
+        safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", display_name).strip(" ._")[:60] or f"live_{session_id[:8]}"
+        platform_label = PLATFORM_LABELS.get(str(job.get("platform_code") or "").strip().lower(), "")
+        file_stem = f"{platform_label}_{safe_name}" if platform_label else safe_name
+        out_path = _reserve_dest_path(dest_dir, f"{file_stem}_{ts_file}.{out_ext}")
+        _ensure_within_dir(out_path, dest_dir)
+        out_name = out_path.name
+        stop_keepalive = threading.Event()
+
+        def _keepalive_loop() -> None:
+            while not stop_keepalive.wait(60.0):
+                _update_recording(session_id, {"status": "running"})
+
+        keepalive_thread = threading.Thread(target=_keepalive_loop, daemon=True)
+        keepalive_thread.start()
+        try:
+            merge_ts_segments(segments, out_path)
+            check = verify_integrity(out_path)
+        finally:
+            stop_keepalive.set()
+            keepalive_thread.join(timeout=2.0)
+        if check.get("verified"):
+            title = display_name
+            cover_rel = _try_extract_cover(out_path, f"rec_{session_id[:12]}")
+            try:
+                media_payload: Dict[str, Any] = {
+                    "user_id": user_id,
+                    "media_type": "recording",
+                    "source_type": "recording",
+                    "source_task_id": session_id,
+                    "platform_code": job.get("platform_code"),
+                    "title": title,
+                    "file_name": out_name,
+                    "storage_path": f"recordings/{out_name}",
+                    "mime_type": RECORDING_MIME_TYPES[out_ext],
+                    "file_ext": out_ext,
+                    "file_size_bytes": check.get("size_bytes", 0),
+                    "sha256_hash": check.get("sha256"),
+                    "width": check.get("width"),
+                    "height": check.get("height"),
+                    "duration_seconds": check.get("duration_seconds"),
+                    "integrity_status": "verified",
+                }
+                if cover_rel:
+                    media_payload["cover_path"] = cover_rel
+                media_file_id = _register_media(media_payload)
+            except httpx.HTTPStatusError as exc:
+                out_path.unlink(missing_ok=True)
+                if cover_rel:
+                    (STORAGE_ROOT / cover_rel).unlink(missing_ok=True)
+                if exc.response is not None and exc.response.status_code == 404:
+                    logger.info("recording session %s was deleted during postprocess; cleaned up output file", session_id)
+                    return
+                raise
+            except Exception:
+                out_path.unlink(missing_ok=True)
+                if cover_rel:
+                    (STORAGE_ROOT / cover_rel).unlink(missing_ok=True)
+                raise
+            duration_int = int(check["duration_seconds"]) if check.get("duration_seconds") is not None else None
+            final_status = str(job.get("final_status") or "completed").strip()
+            if final_status not in ("completed", "interrupted", "cancelled"):
+                final_status = "completed"
+            _update_recording(
+                session_id,
+                {
+                    "status": final_status,
+                    "final_media_file_id": media_file_id or None,
+                    "integrity_verified": True,
+                    "file_size_bytes": check.get("size_bytes", 0),
+                    "duration_seconds": duration_int,
+                },
+            )
+        else:
+            out_path.unlink(missing_ok=True)
+            _update_recording(
+                session_id,
+                {
+                    "status": "failed",
+                    "integrity_verified": False,
+                    "error_message": check.get("error") or "recording integrity verification failed",
+                },
+            )
+    except Exception as exc:
+        safe_exc = _redact_text(exc)
+        logger.error("recording finalize failed for session %s: %s", session_id, safe_exc)
+        _update_recording(
+            session_id,
+            {
+                "status": "failed",
+                "integrity_verified": False,
+                "error_message": f"recording postprocess failed: {safe_exc[:450]}",
+            },
+        )
+    finally:
+        if _is_safe_temp_dir(temp_dir):
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+_inflight_lock = threading.Lock()
+_inflight_jobs: set = set()
+
+
+def _handle_job(job: Dict[str, Any], rdb: Optional[redis.Redis] = None) -> None:
+    # Duplicate delivery of the same finalize job must not run twice
+    # concurrently (double registration / same-name landing races).
+    job_key = str(job.get("session_id") or job.get("task_id") or "")
+    if job_key:
+        with _inflight_lock:
+            if job_key in _inflight_jobs:
+                logger.warning("skipping duplicate in-flight media-worker job %s", job_key)
+                return
+            _inflight_jobs.add(job_key)
+    try:
+        if job.get("job_type") == "recording_finalize":
+            _finalize_recording(job)
+        else:
+            _finalize_download(job, rdb=rdb)
+    except Exception as exc:
+        logger.error("media-worker job failed: %s", _redact_text(exc))
+    finally:
+        if job_key:
+            with _inflight_lock:
+                _inflight_jobs.discard(job_key)
+
+
+def _install_signal_handlers() -> None:
+    def _on_signal(signum: int, _frame: Any) -> None:
+        logger.info("Received signal %d; shutting down media-worker gracefully...", signum)
+        _shutdown_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_signal)
+        except ValueError:
+            pass
+
+
+def _dead_letter(rdb: redis.Redis, queue: str, raw: str) -> None:
+    """Park a malformed job in a bounded dead-letter list for inspection
+    instead of silently losing it (full ack/redelivery needs queue redesign)."""
+    try:
+        rdb.lpush(queue, raw)
+        rdb.ltrim(queue, 0, 99)
+    except Exception:
+        pass
+
+
+def main() -> None:
+    _install_signal_handlers()
+    logger.info("Starting Aclex Media Worker (%s, initial_concurrency=%d)", WORKER_ID, _dynamic_limit)
+    last_hb = 0.0
+    redis_pool = redis.ConnectionPool.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=5)
+    rdb: Optional[redis.Redis] = None
+
+    try:
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            while not _shutdown_event.is_set():
+                if time.time() - last_hb > 20:
+                    _heartbeat()
+                    last_hb = time.time()
+                try:
+                    if rdb is None:
+                        rdb = redis.Redis(connection_pool=redis_pool)
+                    limit = _effective_limit(_dynamic_limit)
+                    if _get_active() >= limit:
+                        time.sleep(0.5)
+                        continue
+                    item = rdb.brpop("aclex:queue:media_postprocess", timeout=2)
+                    if not item:
+                        continue
+                    _, raw = item
+                    try:
+                        job = json.loads(raw)
+                    except json.JSONDecodeError as exc:
+                        logger.warning("dead-lettering malformed JSON from media_postprocess queue: %s", exc)
+                        _dead_letter(rdb, "aclex:queue:media_postprocess:dead", raw)
+                        continue
+                    if not isinstance(job, dict):
+                        logger.warning("dead-lettering non-object job payload from media_postprocess queue")
+                        _dead_letter(rdb, "aclex:queue:media_postprocess:dead", raw)
+                        continue
+
+                    def _run(jb: Dict[str, Any] = job, client: Optional[redis.Redis] = rdb) -> None:
+                        try:
+                            _handle_job(jb, rdb=client)
+                        except Exception as exc:
+                            logger.error("media-worker task raised unhandled error: %s", _redact_text(exc))
+                        finally:
+                            _adjust_active(-1)
+
+                    _adjust_active(1)
+                    try:
+                        pool.submit(_run)
+                    except Exception:
+                        _adjust_active(-1)
+                        raise
+                except Exception as exc:
+                    if _shutdown_event.is_set():
+                        break
+                    logger.warning("media-worker loop warning: %s", _redact_text(exc))
+                    rdb = None
+                    time.sleep(3)
+    finally:
+        redis_pool.disconnect()
+        _http_client.close()
+
+
+if __name__ == "__main__":
+    main()

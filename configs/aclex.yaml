@@ -1,0 +1,30 @@
+# Reference configuration template only.
+# Runtime configuration for Aclex services is driven by environment variables in `.env`.
+app:
+  name: Aclex
+  version: "0.1.0"
+  architecture: modular-monolith-with-workers
+
+queues:
+  parse: "aclex:queue:parse"
+  download: "aclex:queue:download"
+  live_monitor: "aclex:queue:live_monitor"
+  recording: "aclex:queue:recording"
+  media_postprocess: "aclex:queue:media_postprocess"
+  events_channel: "aclex:events:tasks"
+
+limits:
+  max_download_size_mb: 10240
+  task_timeout_seconds: 3600
+  max_batch_urls: 50
+  default_check_interval_seconds: 60
+  min_check_interval_seconds: 15
+  default_segment_seconds: 1800
+
+security:
+  ssrf_protection: true
+  block_private_ips: true
+  block_cloud_metadata: true
+  encrypt_credentials_aes256_gcm: true
+  redact_sensitive_log_fields: true
+  disable_shell_execution: true

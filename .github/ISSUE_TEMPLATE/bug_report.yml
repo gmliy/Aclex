@@ -1,0 +1,48 @@
+name: 问题反馈
+description: 解析失败、录制异常、安装报错等
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请不要粘贴你的 Cookie、密码、API Key 或服务器地址。
+  - type: input
+    id: version
+    attributes:
+      label: Aclex 版本
+      description: 例如 v0.1.0，不确定可填安装日期
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 出问题的平台
+      options:
+        - 抖音
+        - 快手
+        - B站
+        - YouTube
+        - TikTok
+        - X
+        - Twitch
+        - Instagram
+        - Pinterest
+        - Pixiv
+        - 通用站点
+        - 安装 / 部署
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 你做了什么、期望什么、实际发生了什么。链接可以打码后贴出。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志（可选）
+      description: 后台「日志」页或容器日志里和问题相关的几行，注意去掉 Cookie 和密钥。
+      render: shell

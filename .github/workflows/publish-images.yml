@@ -1,0 +1,180 @@
+name: Publish images
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      extra_tag:
+        description: "Extra image tag to publish (e.g. v0.1.0), optional"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build (${{ matrix.service.name }}, ${{ matrix.arch.name }})
+    runs-on: ${{ matrix.arch.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - { name: api, dockerfile: apps/api/Dockerfile }
+          - { name: recorder, dockerfile: apps/recorder/Dockerfile }
+          - { name: parser, dockerfile: services/parser/Dockerfile }
+          - { name: web, dockerfile: apps/web/Dockerfile }
+        arch:
+          - { name: amd64, platform: linux/amd64, runner: ubuntu-24.04 }
+          - { name: arm64, platform: linux/arm64, runner: ubuntu-24.04-arm }
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/aclex-${{ matrix.service.name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.service.dockerfile }}
+          platforms: ${{ matrix.arch.platform }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          provenance: false
+          build-args: |
+            NEXT_PUBLIC_API_URL=
+            API_INTERNAL_URL=http://api:8080
+          cache-from: type=gha,scope=${{ matrix.service.name }}-${{ matrix.arch.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service.name }}-${{ matrix.arch.name }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.service.name }}-${{ matrix.arch.name }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  merge:
+    name: merge (${{ matrix.service }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [api, recorder, parser, web]
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/aclex-${{ matrix.service }}
+      EXTRA_TAG: ${{ inputs.extra_tag }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digests-${{ matrix.service }}-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create manifest list
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(/tmp/digests/*)
+          if [[ ${#files[@]} -ne 2 ]]; then
+            echo "::error::expected 2 digests, got ${#files[@]}"
+            ls -la /tmp/digests || true
+            exit 1
+          fi
+          refs=()
+          for f in "${files[@]}"; do
+            refs+=("${IMAGE}@sha256:$(basename "$f")")
+          done
+
+          tags=(latest "sha-${GITHUB_SHA::7}")
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tags+=("${GITHUB_REF_NAME}")
+          fi
+          if [[ -n "${EXTRA_TAG:-}" ]]; then
+            tags+=("${EXTRA_TAG}")
+          fi
+
+          declare -A seen=()
+          tag_args=()
+          for t in "${tags[@]}"; do
+            if [[ -z "${seen[$t]:-}" ]]; then
+              seen[$t]=1
+              tag_args+=(-t "${IMAGE}:${t}")
+            fi
+          done
+
+          docker buildx imagetools create "${tag_args[@]}" "${refs[@]}"
+
+      - name: Verify platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          got=$(docker buildx imagetools inspect --raw "${IMAGE}:sha-${GITHUB_SHA::7}" \
+            | jq -r '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort | join(" ")')
+          echo "platforms: ${got}"
+          [[ "${got}" == "linux/amd64 linux/arm64" ]]
+
+  release:
+    name: release
+    needs: merge
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag already exists, skipping"
+            exit 0
+          fi
+          gh release create "$tag" \
+            --title "$tag" \
+            --generate-notes \
+            --verify-tag
