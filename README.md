@@ -36,6 +36,22 @@
 - **小白零代码快捷指令** — `POST /api/v1/parser/auto` 一步返回带签名票据的直下链接；在后台「系统设置 → API 密钥管理」可直接选择快捷指令自动保存位置（本机 / OpenList / R2 / S3），无需修改手机端快捷指令即可自动云端备份。
 - **极简自适应后台与安全加固** — 纯白简约浅色 / 深色 / 自动跟随系统主题，PC 与手机端全面自适应，中英双语、SSE 无刷新实时更新与动态容器监控；内置双层 SSRF 防护、AES-256-GCM 凭据加密、非 root 容器与 Docker Socket Proxy 隔离。
 
+## 界面预览
+
+<details>
+<summary>展开查看界面截图（PC 端 + 手机端，共 8 张）</summary>
+
+| 页面 | PC 端 | 手机端 |
+| :--- | :---: | :---: |
+| 登录页 | ![登录页 PC](docs/screenshots/pc/login.png) | <img src="docs/screenshots/mobile/login.png" alt="登录页 手机端" width="220" /> |
+| 仪表盘 | ![仪表盘 PC](docs/screenshots/pc/dashboard.png) | <img src="docs/screenshots/mobile/dashboard.png" alt="仪表盘 手机端" width="220" /> |
+| 直播监控 | ![直播监控 PC](docs/screenshots/pc/live-monitor.png) | <img src="docs/screenshots/mobile/live-monitor.png" alt="直播监控 手机端" width="220" /> |
+| 媒体库 | ![媒体库 PC](docs/screenshots/pc/media.png) | <img src="docs/screenshots/mobile/media.png" alt="媒体库 手机端" width="220" /> |
+
+> 截图由 `Screenshots` 工作流在云端临时环境（全新空库 + 随机 dummy 凭据）自动生成，仅展示零数据干净界面。
+
+</details>
+
 ## 快速安装
 
 一键安装脚本推荐 **Ubuntu 22.04 / 24.04、Debian 12**；程序基于 Docker Compose（提供 `amd64` / `arm64` GHCR 预构建镜像），也支持其他 Linux 发行版、1Panel / 宝塔面板及群晖 / 飞牛 / Unraid 等 NAS 部署（最低 2 vCPU / 2 GB 内存，推荐 4 GB）：

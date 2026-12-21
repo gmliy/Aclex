@@ -1,0 +1,128 @@
+name: Screenshots
+
+# Manual-only: boots the prebuilt GHCR images on a throwaway GitHub runner with
+# a brand-new empty database and random dummy credentials, captures clean UI
+# screenshots with Playwright, and commits them to docs/screenshots/.
+#
+# Safety properties:
+# - Never builds images (pull-only, `up --no-build`); never runs on this repo's
+#   production servers.
+# - The .env is generated per-run with `openssl rand` secrets and stays on the
+#   ephemeral runner (gitignored, never committed).
+# - Fresh runner => fresh postgres volume => initdb runs the schema migrations
+#   only; screenshots therefore show zero-data UI with no real keys, domains,
+#   or personal data.
+# - The bot commit carries [skip ci] so it does not retrigger CI / Publish.
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "GHCR image tag to capture (latest or v0.1.0)"
+        required: false
+        type: string
+        default: "latest"
+
+permissions:
+  contents: write
+  packages: read
+
+concurrency:
+  group: screenshots
+  cancel-in-progress: false
+
+jobs:
+  screenshots:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      ACLEX_TAG: ${{ inputs.image_tag || 'latest' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Generate throwaway .env (random dummy secrets)
+        run: |
+          set -euo pipefail
+          {
+            echo "APP_ENV=production"
+            echo "APP_VERSION=0.1.0"
+            echo "JWT_SECRET=$(openssl rand -hex 32)"
+            echo "CREDENTIAL_ENCRYPTION_KEY=$(openssl rand -hex 32)"
+            echo "INTERNAL_SERVICE_TOKEN=$(openssl rand -hex 24)"
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)"
+            echo "REDIS_PASSWORD=$(openssl rand -hex 16)"
+            echo "ADMIN_PASSWORD=$(openssl rand -hex 12)"
+            echo "ADMIN_EMAIL=admin@aclex.invalid"
+            echo "ADMIN_USERNAME=admin"
+            echo "POSTGRES_DB=aclex"
+            echo "POSTGRES_USER=aclex"
+            echo "CORS_ALLOWED_ORIGINS=http://localhost:3000"
+            echo "NEXT_PUBLIC_API_URL="
+          } > .env
+          chmod 600 .env
+          echo "Generated throwaway env for ACLEX_TAG=${ACLEX_TAG}"
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin
+
+      - name: Pull prebuilt images (no build)
+        run: docker compose --env-file .env pull
+
+      - name: Start stack (fresh empty database via initdb migrations)
+        run: |
+          mkdir -p storage/tmp storage/videos storage/images storage/audio storage/recordings storage/covers storage/subtitles
+          sudo chown -R 10001:10001 storage || true
+          docker compose --env-file .env up -d --wait --no-build
+
+      - name: Verify readiness
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/api/v1/system/health >/dev/null 2>&1; then
+              echo "api healthy"
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS -o /dev/null http://127.0.0.1:3000/login
+          echo "web ready"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Install Playwright (chromium only)
+        run: |
+          mkdir -p /tmp/pw && cd /tmp/pw
+          npm init -y >/dev/null 2>&1
+          npm install playwright --no-audit --no-fund --loglevel=error
+          npx playwright install --with-deps chromium
+
+      - name: Capture screenshots
+        run: |
+          set -euo pipefail
+          mkdir -p docs/screenshots/pc docs/screenshots/mobile
+          cp scripts/capture-screenshots.mjs /tmp/pw/
+          ADMIN_USERNAME="$(grep '^ADMIN_USERNAME=' .env | cut -d= -f2-)" \
+          ADMIN_PASSWORD="$(grep '^ADMIN_PASSWORD=' .env | cut -d= -f2-)" \
+            node /tmp/pw/capture-screenshots.mjs "$GITHUB_WORKSPACE/docs/screenshots"
+
+      - name: List captured files
+        run: ls -la docs/screenshots/pc docs/screenshots/mobile
+
+      - name: Tear down stack
+        if: always()
+        run: docker compose --env-file .env down -v || true
+
+      - name: Commit screenshots
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/screenshots
+          if git diff --cached --quiet; then
+            echo "No screenshot changes to commit"
+            exit 0
+          fi
+          git commit -m "docs: add UI screenshots [skip ci]"
+          git push
