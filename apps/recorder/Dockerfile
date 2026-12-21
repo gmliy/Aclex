@@ -6,7 +6,7 @@ COPY apps/api/ ./apps/api/
 COPY apps/recorder/ ./apps/recorder/
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/aclex-recorder ./apps/recorder/cmd/recorder
 
-FROM alpine:3.25.0
+FROM alpine:3.25.1
 RUN apk add --no-cache ca-certificates tzdata ffmpeg \
     && addgroup -S -g 10001 aclex && adduser -S -G aclex -u 10001 aclex \
     && mkdir -p /data/storage && chown -R aclex:aclex /data/storage
