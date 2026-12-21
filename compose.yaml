@@ -1,0 +1,407 @@
+name: aclex
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+# Least-privilege environment injection: no service gets `env_file: .env`
+# anymore. Compose reads .env only for ${...} interpolation below, and each
+# container receives just the variables its code actually reads. In
+# particular parser (which embeds media-worker and processes untrusted
+# platform content) never sees JWT_SECRET, CREDENTIAL_ENCRYPTION_KEY,
+# ADMIN_PASSWORD or POSTGRES_PASSWORD.
+#
+# Container consolidation (7 containers total):
+#   - api runs the HTTP API and embedded scheduler goroutine (EMBED_SCHEDULER=true)
+#   - parser runs the FastAPI parser and embedded media-worker process (EMBED_MEDIA_WORKER=true)
+#   - recorder stays isolated so restarting api/parser never interrupts live recordings
+#   - web, postgres, redis, docker-socket-proxy complete the 7-container stack
+#
+# The api container also no longer mounts /var/run/docker.sock. Dashboard
+# container stats go through docker-socket-proxy (read-only CONTAINERS
+# section, POST disabled) on the dedicated internal docker-proxy-net,
+# which only api and the proxy join; parser/recorder/etc. stay on the
+# default network and cannot reach the proxy.
+
+services:
+  postgres:
+    image: postgres:15.10-alpine3.20
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-aclex}
+      POSTGRES_USER: ${POSTGRES_USER:-aclex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      # Only the *.up.sql files are mounted, one per line. The postgres
+      # entrypoint runs EVERY *.sql in /docker-entrypoint-initdb.d in
+      # lexical order, so mounting the whole migrations/ directory would
+      # also execute the *.down.sql rollback scripts on a fresh database.
+      # Keep this list in sync when adding migrations (up files only).
+      - ./migrations/000001_init_schema.up.sql:/docker-entrypoint-initdb.d/000001_init_schema.up.sql:ro
+      - ./migrations/000002_seed_platforms.up.sql:/docker-entrypoint-initdb.d/000002_seed_platforms.up.sql:ro
+      - ./migrations/000003_align_platforms.up.sql:/docker-entrypoint-initdb.d/000003_align_platforms.up.sql:ro
+      - ./migrations/000007_new_platforms_and_avatars.up.sql:/docker-entrypoint-initdb.d/000007_new_platforms_and_avatars.up.sql:ro
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"${POSTGRES_USER:-aclex}\" -d \"${POSTGRES_DB:-aclex}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    logging: *default-logging
+
+  redis:
+    image: redis:7.2.6-alpine3.20
+    restart: unless-stopped
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      # Same secret, exposed as $REDIS_PASSWORD for the entrypoint sed
+      # below (REDISCLI_AUTH is consumed by redis-cli, not the shell).
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    # Password comes from a config file instead of a command-line
+    # --requirepass argument: `docker top` / ps inside the container (and
+    # /proc/<pid>/cmdline on the host) would otherwise expose it in plain
+    # text. Compose v5.8.1 has no *.conf.template auto-rendering, so the
+    # entrypoint renders deploy/redis/redis.conf.template (mounted read-only)
+    # into /tmp/redis.conf and execs redis-server on it. The rendered file
+    # exists only inside the container; the sed process is gone by the time
+    # redis-server runs, so the final process cmdline — the one ps shows —
+    # carries no password.
+    #
+    # Rendering reads the password via awk's ENVIRON[] (not -v, which would
+    # interpret backslash escapes) and splices it in with substr/index, so a
+    # password containing |, &, or \ survives byte-for-byte. The rendered
+    # file is chowned to redis and chmod 600 before redis-server starts.
+    command:
+      - sh
+      - -c
+      - |
+        awk '{ n=index($$0,"__REDIS_PASSWORD__"); if (n>0) print substr($$0,1,n-1) ENVIRON["REDIS_PASSWORD"] substr($$0,n+18); else print }' /usr/local/etc/redis/redis.conf.template > /tmp/redis.conf && chown redis:redis /tmp/redis.conf && chmod 600 /tmp/redis.conf && exec gosu redis redis-server /tmp/redis.conf
+    volumes:
+      - redis_data:/data
+      - ./deploy/redis/redis.conf.template:/usr/local/etc/redis/redis.conf.template:ro
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    logging: *default-logging
+
+  # Read-only Docker API proxy for dashboard container stats.
+  # Only GET/HEAD on the CONTAINERS section (list + stats) and _ping are
+  # allowed; POST=0 blocks every write (create/start/stop/exec/...).
+  # No published port, and it sits alone with api on docker-proxy-net.
+  # Upstream only supports the lts/latest/3.4 tags (numbered release
+  # tags are deprecated), so pin the HAProxy 3.4 line instead of latest.
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:3.4
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    environment:
+      CONTAINERS: "1"
+      PING: "1"
+      POST: "0"
+      EVENTS: "0"
+      VERSION: "0"
+      INFO: "0"
+      AUTH: "0"
+      SECRETS: "0"
+      BUILD: "0"
+      COMMIT: "0"
+      CONFIGS: "0"
+      DISTRIBUTION: "0"
+      EXEC: "0"
+      GRPC: "0"
+      IMAGES: "0"
+      NETWORKS: "0"
+      NODES: "0"
+      PLUGINS: "0"
+      SERVICES: "0"
+      SESSION: "0"
+      SWARM: "0"
+      SYSTEM: "0"
+      TASKS: "0"
+      VOLUMES: "0"
+      ALLOW_START: "0"
+      ALLOW_STOP: "0"
+      ALLOW_RESTARTS: "0"
+      ALLOW_PAUSE: "0"
+      ALLOW_UNPAUSE: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-proxy-net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2375/_ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    logging: *default-logging
+
+  api:
+    image: ghcr.io/gmliy/aclex-api:${ACLEX_TAG:-latest}
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      APP_VERSION: ${APP_VERSION:-0.1.0}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      API_HOST: "0.0.0.0"
+      API_PORT: "8080"
+      EMBED_SCHEDULER: ${EMBED_SCHEDULER:-true}
+      DATABASE_URL: postgres://${POSTGRES_USER:-aclex}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-aclex}?sslmode=disable
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      CREDENTIAL_ENCRYPTION_KEY: ${CREDENTIAL_ENCRYPTION_KEY:?CREDENTIAL_ENCRYPTION_KEY is required}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN is required}
+      # Dedicated HMAC key for webhook X-Aclex-Signature-256 headers.
+      # Optional: empty disables signing (api logs a startup warning). Never
+      # falls back to JWT_SECRET. Generate with: openssl rand -hex 32
+      WEBHOOK_SIGNING_SECRET: ${WEBHOOK_SIGNING_SECRET:-}
+      # IANA timezone for the daily parse quota window. Defaults to Asia/Shanghai.
+      QUOTA_TIMEZONE: ${QUOTA_TIMEZONE:-Asia/Shanghai}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@aclex.local}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
+      TRUST_CLOUDFLARE_HEADERS: ${TRUST_CLOUDFLARE_HEADERS:-false}
+      ALLOW_UNAUTHENTICATED_ADMIN: ${ALLOW_UNAUTHENTICATED_ADMIN:-false}
+      ALLOW_PRIVATE_NETWORK_URLS: ${ALLOW_PRIVATE_NETWORK_URLS:-false}
+      PARSER_SERVICE_URL: http://parser:8090
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      STORAGE_ROOT: /data/storage
+      MAX_DOWNLOAD_SIZE_MB: ${MAX_DOWNLOAD_SIZE_MB:-10240}
+      TASK_TIMEOUT_SECONDS: ${TASK_TIMEOUT_SECONDS:-3600}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      RECORDER_CONCURRENCY: ${RECORDER_CONCURRENCY:-3}
+      SCHEDULER_TICK_SECONDS: ${SCHEDULER_TICK_SECONDS:-15}
+      STUCK_TASK_TIMEOUT_MINUTES: ${STUCK_TASK_TIMEOUT_MINUTES:-30}
+      DISK_MIN_FREE_GB: ${DISK_MIN_FREE_GB:-5}
+      DISK_MAX_USED_PERCENT: ${DISK_MAX_USED_PERCENT:-90}
+      DOCKER_HOST: tcp://docker-socket-proxy:2375
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      ALL_PROXY: ${ALL_PROXY:-}
+      http_proxy: ${http_proxy:-}
+      https_proxy: ${https_proxy:-}
+      all_proxy: ${all_proxy:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,api,parser,postgres,redis,scheduler,recorder,media-worker,web,docker-socket-proxy,openlist,host.docker.internal}
+    volumes:
+      - ./storage:/data/storage
+    # Lets the api reach an OpenList listening on the host. Default
+    # openlist_url is http://openlist:5244 (OpenList container joined to
+    # the aclex network: docker network connect aclex_default openlist).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080"
+    networks:
+      - default
+      - docker-proxy-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      docker-socket-proxy:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/v1/system/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    logging: *default-logging
+
+  parser:
+    image: ghcr.io/gmliy/aclex-parser:${ACLEX_TAG:-latest}
+    build:
+      context: .
+      dockerfile: services/parser/Dockerfile
+    restart: unless-stopped
+    # tini-style init: reaps orphaned zombies from child processes and
+    # forwards signals to PID 1's children.
+    init: true
+    # 25s > supervisor's 12s parallel SIGTERM wait + 3s SIGKILL fallback,
+    # so Docker never has to SIGKILL PID 1 mid-shutdown.
+    stop_grace_period: 25s
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    environment:
+      APP_VERSION: ${APP_VERSION:-0.1.0}
+      PARSER_HOST: "0.0.0.0"
+      PARSER_PORT: "8090"
+      EMBED_MEDIA_WORKER: ${EMBED_MEDIA_WORKER:-true}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      API_INTERNAL_URL: http://api:8080
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN is required}
+      STORAGE_ROOT: /data/storage
+      ALLOW_PRIVATE_NETWORK_URLS: ${ALLOW_PRIVATE_NETWORK_URLS:-false}
+      PARSER_CONCURRENCY: ${PARSER_CONCURRENCY:-4}
+      PARSE_TIMEOUT_SECONDS: ${PARSE_TIMEOUT_SECONDS:-90}
+      GALLERYDL_PARSE_MAX_ITEMS: ${GALLERYDL_PARSE_MAX_ITEMS:-100}
+      MEDIA_WORKER_CONCURRENCY: ${MEDIA_WORKER_CONCURRENCY:-2}
+      # Optional third-party no-watermark resolver for Pipixia. Empty
+      # (default) disables it: user share URLs are never sent to an outside
+      # service and the adapter falls back to native (watermarked) parsing.
+      # Set only if you trust the resolver; see .env.example for the privacy
+      # implications.
+      PIPIXIA_CLEAN_API: ${PIPIXIA_CLEAN_API:-}
+      PIPIXIA_CLEAN_API_TIMEOUT: ${PIPIXIA_CLEAN_API_TIMEOUT:-12}
+      FFMPEG_MERGE_TIMEOUT_SECONDS: ${FFMPEG_MERGE_TIMEOUT_SECONDS:-7200}
+      FFPROBE_TIMEOUT_SECONDS: ${FFPROBE_TIMEOUT_SECONDS:-120}
+      FFMPEG_THUMBNAIL_TIMEOUT_SECONDS: ${FFMPEG_THUMBNAIL_TIMEOUT_SECONDS:-60}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      ALL_PROXY: ${ALL_PROXY:-}
+      http_proxy: ${http_proxy:-}
+      https_proxy: ${https_proxy:-}
+      all_proxy: ${all_proxy:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,api,parser,postgres,redis,recorder,web,docker-socket-proxy,openlist,host.docker.internal}
+    volumes:
+      - ./storage:/data/storage
+    networks:
+      - default
+    depends_on:
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+    logging: *default-logging
+
+  recorder:
+    image: ghcr.io/gmliy/aclex-recorder:${ACLEX_TAG:-latest}
+    build:
+      context: .
+      dockerfile: apps/recorder/Dockerfile
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      APP_VERSION: ${APP_VERSION:-0.1.0}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: postgres://${POSTGRES_USER:-aclex}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-aclex}?sslmode=disable
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN is required}
+      PARSER_SERVICE_URL: http://parser:8090
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      STORAGE_ROOT: /data/storage
+      RECORDER_CONCURRENCY: ${RECORDER_CONCURRENCY:-3}
+      ALLOW_PRIVATE_NETWORK_URLS: ${ALLOW_PRIVATE_NETWORK_URLS:-false}
+      # Outbound proxy for ffmpeg stream fetching (inherits container
+      # env); NO_PROXY keeps the internal parser call direct.
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      ALL_PROXY: ${ALL_PROXY:-}
+      http_proxy: ${http_proxy:-}
+      https_proxy: ${https_proxy:-}
+      all_proxy: ${all_proxy:-}
+      NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,api,parser,postgres,redis,recorder,web,docker-socket-proxy,openlist,host.docker.internal}
+    volumes:
+      - ./storage:/data/storage
+    networks:
+      - default
+    depends_on:
+      api:
+        condition: service_healthy
+      parser:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+    logging: *default-logging
+
+  web:
+    image: ghcr.io/gmliy/aclex-web:${ACLEX_TAG:-latest}
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL-http://localhost:8080}
+        API_INTERNAL_URL: ${API_INTERNAL_URL:-http://api:8080}
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL-http://localhost:8080}
+      API_INTERNAL_URL: ${API_INTERNAL_URL:-http://api:8080}
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    networks:
+      - default
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    logging: *default-logging
+
+networks:
+  default:
+  # Only api + docker-socket-proxy. internal: no route to the internet
+  # or the host, and nothing else can reach the Docker API proxy.
+  docker-proxy-net:
+    internal: true
+
+volumes:
+  pg_data:
+  redis_data:

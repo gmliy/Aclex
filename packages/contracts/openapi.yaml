@@ -1,0 +1,641 @@
+openapi: 3.1.0
+info:
+  title: Aclex REST API
+  version: 0.1.0
+  description: Unified media parsing, streaming proxy, remote storage sync, and livestream recording platform API.
+servers:
+  - url: http://localhost:8080/api/v1
+security:
+  - bearerAuth: []
+  - apiKeyAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT bearer token issued by POST /auth/login.
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: User API key created via POST /auth/api-keys.
+    internalTokenAuth:
+      type: apiKey
+      in: header
+      name: X-Internal-Token
+      description: Shared internal service token for worker callbacks.
+paths:
+  /system/health:
+    get:
+      summary: System health check (PostgreSQL & Redis)
+      security: []
+      responses:
+        "200":
+          description: Healthy
+  /system/overview:
+    get:
+      summary: Dashboard metrics, runtime stats, and Redis queue depths
+      responses:
+        "200":
+          description: Overview stats
+  /system/containers:
+    get:
+      summary: Real-time container CPU and memory stats (admin only)
+      responses:
+        "200":
+          description: Container CPU/memory snapshot with API uptime and sample timestamp
+        "403":
+          description: Admin role required
+  /system/logs:
+    get:
+      summary: List redacted system operational logs with pagination and filters
+      parameters:
+        - name: service
+          in: query
+          schema:
+            type: string
+        - name: level
+          in: query
+          schema:
+            type: string
+        - name: page
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: System logs
+  /workers:
+    get:
+      summary: List registered worker nodes and heartbeat status
+      responses:
+        "200":
+          description: Worker list
+  /auth/login:
+    post:
+      summary: Authenticate user and issue JWT bearer token
+      security: []
+      responses:
+        "200":
+          description: JWT issued
+  /auth/me:
+    get:
+      summary: Get current authenticated user profile
+      responses:
+        "200":
+          description: User profile
+  /auth/change-password:
+    post:
+      summary: Change the current user's password
+      responses:
+        "200":
+          description: Password updated
+  /auth/stream-token:
+    post:
+      summary: Issue a short-lived scoped ticket for media streaming/downloading or SSE
+      description: Exchanges an authenticated session (Bearer JWT or API key) for a short-lived signed ticket scoped to either a specific media resource ("media") or the real-time task SSE stream ("sse"), avoiding exposure of the long-lived master JWT in URL query strings.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - purpose
+              properties:
+                purpose:
+                  type: string
+                  enum: [media, sse]
+                  description: Target ticket scope ("media" for stream/download URLs, "sse" for /tasks/stream).
+                resource_id:
+                  type: string
+                  description: Required media file ID when purpose is "media".
+      responses:
+        "200":
+          description: Short-lived scoped stream/SSE ticket issued
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: string
+                  message:
+                    type: string
+                  data:
+                    type: object
+                    properties:
+                      token:
+                        type: string
+                      expires_in:
+                        type: integer
+                      purpose:
+                        type: string
+        "400":
+          description: Invalid purpose or missing resource_id
+        "401":
+          description: Unauthorized
+  /auth/api-keys:
+    get:
+      summary: List user API keys
+      responses:
+        "200":
+          description: API key list
+    post:
+      summary: Create a new API key
+      responses:
+        "201":
+          description: API key created
+  /auth/api-keys/{id}:
+    delete:
+      summary: Revoke and delete an API key by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: API key deleted
+  /auth/settings:
+    get:
+      summary: Get user download, recording, and storage settings
+      responses:
+        "200":
+          description: User settings
+    put:
+      summary: Update user download, recording, and storage settings
+      responses:
+        "200":
+          description: User settings updated
+  /platforms:
+    get:
+      summary: List configured platforms and capabilities
+      responses:
+        "200":
+          description: Platform list
+  /platforms/{code}:
+    patch:
+      summary: Enable or disable a platform adapter
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Platform updated
+  /platforms/{code}/credentials:
+    post:
+      summary: Save AES-256-GCM encrypted credentials/cookies for a platform
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "201":
+          description: Credentials saved
+  /platforms/{code}/health-check:
+    post:
+      summary: Run an on-demand health check for a platform adapter
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Health check result
+  /parser/auto:
+    post:
+      summary: Synchronously parse video, gallery, or Live Photo links (Apple Shortcuts / API)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - url
+              properties:
+                url:
+                  type: string
+                  description: Media URL or share text containing a URL.
+                media_kind:
+                  type: string
+                  enum: [auto, video, image]
+                  default: auto
+                live_photo_mode:
+                  type: string
+                  enum: [video, motion, mov, livp, both, image]
+                  default: video
+      responses:
+        "200":
+          description: Parsed media with signed download_urls, motion_photo_urls, items, and zip_url
+  /parser/video:
+    post:
+      summary: Submit single or batch video/auto URLs for async parsing
+      responses:
+        "201":
+          description: Parse task(s) queued
+  /parser/tasks:
+    get:
+      summary: List parse tasks with pagination
+      parameters:
+        - name: media_kind
+          in: query
+          schema:
+            type: string
+        - name: page
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Parse task list
+    delete:
+      summary: Clear parse task history
+      responses:
+        "200":
+          description: Parse tasks cleared
+  /parser/tasks/{id}:
+    get:
+      summary: Get a single parse task by ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Parse task detail
+  /parser/tasks/{id}/media:
+    get:
+      summary: Zero-disk streaming proxy for parsed video, gallery images, Live Photos, Android Motion Photos, DASH/HLS remux, and ZIP bundles
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: download
+          in: query
+          schema:
+            type: string
+        - name: index
+          in: query
+          schema:
+            type: integer
+        - name: part
+          in: query
+          schema:
+            type: string
+            enum: [video, mov, livp, motion]
+        - name: all
+          in: query
+          schema:
+            type: string
+        - name: live_mode
+          in: query
+          schema:
+            type: string
+            enum: [motion, livp]
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [thumb]
+      responses:
+        "200":
+          description: Proxied media stream or ZIP archive
+  /images/parse:
+    post:
+      summary: Submit single or batch image/gallery URLs for parsing via gallery-dl
+      responses:
+        "201":
+          description: Image parse task(s) queued
+  /images/tasks:
+    get:
+      summary: List image parse tasks with pagination
+      parameters:
+        - name: media_kind
+          in: query
+          schema:
+            type: string
+        - name: page
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Image parse task list
+  /live/rooms:
+    get:
+      summary: List monitored livestream rooms
+      responses:
+        "200":
+          description: Live rooms
+    post:
+      summary: Add livestream room for monitoring
+      responses:
+        "201":
+          description: Live room created
+  /live/rooms/{id}:
+    patch:
+      summary: Update monitored livestream room configuration
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Live room updated
+    delete:
+      summary: Delete a monitored livestream room
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Live room deleted
+  /live/rooms/{id}/check:
+    post:
+      summary: Trigger an immediate live status check for a room
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Live status check queued
+  /recordings:
+    get:
+      summary: List recording sessions with pagination
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Recording sessions
+    post:
+      summary: Start manual livestream recording session
+      responses:
+        "201":
+          description: Recording queued
+  /recordings/{id}/stop:
+    post:
+      summary: Stop an active livestream recording session
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Stop signal sent
+  /recordings/{id}:
+    delete:
+      summary: Delete a recording session and its stored server file
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Recording deleted
+  /media:
+    get:
+      summary: Search, filter, and list media library files
+      parameters:
+        - name: media_type
+          in: query
+          schema:
+            type: string
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: sort
+          in: query
+          schema:
+            type: string
+        - name: page
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: Media files
+  /media/{id}/stream:
+    get:
+      summary: Stream or preview a media file (supports HTTP Range requests)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Media content stream
+        "206":
+          description: Partial media content stream
+  /media/{id}/download:
+    get:
+      summary: Download a media file as attachment
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: File download
+  /media/{id}:
+    delete:
+      summary: Delete a media file from library and storage
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Media file deleted
+  /media/batch-delete:
+    post:
+      summary: Batch delete multiple media files by ID
+      responses:
+        "200":
+          description: Media files deleted
+  /media/{id}/upload-storage:
+    post:
+      summary: Upload a media file asynchronously to Cloudflare R2 or S3
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "202":
+          description: Upload started
+  /media/{id}/upload-openlist:
+    post:
+      summary: Upload a media file asynchronously to OpenList
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "202":
+          description: Upload started
+  /media/{id}/cancel-upload:
+    post:
+      summary: Cancel an active upload or dismiss a failed upload status
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Upload canceled or dismissed
+  /media/{id}/retry-upload:
+    post:
+      summary: Retry a failed or canceled cloud upload using previous target parameters
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "202":
+          description: Upload retry started
+  /openlist/dirs:
+    get:
+      summary: List directories in the configured OpenList server
+      responses:
+        "200":
+          description: Directory listing
+  /storage/test:
+    post:
+      summary: Test connectivity to Cloudflare R2, S3, or OpenList
+      responses:
+        "200":
+          description: Connection succeeded
+  /notifications/telegram/test:
+    post:
+      summary: Send a test message to verify Telegram Bot Token and Chat ID
+      responses:
+        "200":
+          description: Test message sent
+  /notifications/telegram/daily-summary:
+    post:
+      summary: Immediately generate and send today's Telegram daily summary
+      responses:
+        "200":
+          description: Daily summary sent
+  /tasks:
+    get:
+      summary: List unified parse, download, and recording tasks
+      responses:
+        "200":
+          description: Unified task list
+  /tasks/stream:
+    get:
+      summary: Server-Sent Events (SSE) real-time task progress stream
+      responses:
+        "200":
+          description: text/event-stream
+  /internal/workers/heartbeat:
+    post:
+      summary: Internal worker heartbeat callback
+      security:
+        - internalTokenAuth: []
+      responses:
+        "200":
+          description: Heartbeat recorded
+  /internal/parse-tasks/{id}:
+    patch:
+      summary: Internal worker callback to update parse task status and result
+      security:
+        - internalTokenAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Parse task updated
+  /internal/media:
+    post:
+      summary: Internal worker callback to register a downloaded or recorded media file
+      security:
+        - internalTokenAuth: []
+      responses:
+        "201":
+          description: Media file registered
+  /internal/credentials:
+    get:
+      summary: Internal worker callback to fetch decrypted platform credentials
+      security:
+        - internalTokenAuth: []
+      responses:
+        "200":
+          description: Decrypted credential payload
+  /internal/live-rooms/{id}/status:
+    patch:
+      summary: Internal worker callback to update livestream room status
+      security:
+        - internalTokenAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Live room status updated
+  /internal/recordings/{id}:
+    patch:
+      summary: Internal worker callback to update recording session status and metrics
+      security:
+        - internalTokenAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Recording session updated

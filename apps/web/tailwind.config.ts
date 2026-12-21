@@ -1,0 +1,72 @@
+import type { Config } from "tailwindcss";
+
+const config: Config = {
+  darkMode: "class",
+  content: ["./src/**/*.{ts,tsx}"],
+  theme: {
+    extend: {
+      colors: {
+        "bg-primary": "rgb(var(--bg-primary) / <alpha-value>)",
+        "bg-secondary": "rgb(var(--bg-secondary) / <alpha-value>)",
+        "bg-elevated": "rgb(var(--bg-elevated) / <alpha-value>)",
+        "bg-subtle": "rgb(var(--bg-subtle) / <alpha-value>)",
+        "fg-primary": "rgb(var(--fg-primary) / <alpha-value>)",
+        "fg-secondary": "rgb(var(--fg-secondary) / <alpha-value>)",
+        "fg-muted": "rgb(var(--fg-muted) / <alpha-value>)",
+        "border-default": "rgb(var(--border-default) / <alpha-value>)",
+        "border-subtle": "rgb(var(--border-subtle) / <alpha-value>)",
+        "action-primary": "rgb(var(--action-primary) / <alpha-value>)",
+        "action-primary-fg": "rgb(var(--action-primary-fg) / <alpha-value>)",
+        "action-primary-hover": "rgb(var(--action-primary-hover) / <alpha-value>)",
+        "action-secondary": "rgb(var(--action-secondary) / <alpha-value>)",
+        "action-secondary-fg": "rgb(var(--action-secondary-fg) / <alpha-value>)",
+        "action-secondary-hover": "rgb(var(--action-secondary-hover) / <alpha-value>)",
+        "status-success": "rgb(var(--status-success) / <alpha-value>)",
+        "status-success-bg": "rgb(var(--status-success-bg) / <alpha-value>)",
+        "status-success-border": "rgb(var(--status-success-border) / <alpha-value>)",
+        "status-warning": "rgb(var(--status-warning) / <alpha-value>)",
+        "status-warning-bg": "rgb(var(--status-warning-bg) / <alpha-value>)",
+        "status-warning-border": "rgb(var(--status-warning-border) / <alpha-value>)",
+        "status-danger": "rgb(var(--status-danger) / <alpha-value>)",
+        "status-danger-bg": "rgb(var(--status-danger-bg) / <alpha-value>)",
+        "status-danger-border": "rgb(var(--status-danger-border) / <alpha-value>)",
+        "status-info": "rgb(var(--status-info) / <alpha-value>)",
+        "status-info-bg": "rgb(var(--status-info-bg) / <alpha-value>)",
+        "status-info-border": "rgb(var(--status-info-border) / <alpha-value>)",
+        "focus-ring": "rgb(var(--focus-ring) / <alpha-value>)",
+      },
+      boxShadow: {
+        subtle: "var(--shadow-subtle)",
+        card: "var(--shadow-card)",
+        dropdown: "var(--shadow-dropdown)",
+        modal: "var(--shadow-modal)",
+      },
+      fontFamily: {
+        sans: [
+          "-apple-system",
+          "BlinkMacSystemFont",
+          '"Segoe UI"',
+          "Roboto",
+          '"PingFang SC"',
+          '"Hiragino Sans GB"',
+          '"Microsoft YaHei"',
+          '"Noto Sans CJK SC"',
+          "sans-serif",
+        ],
+        mono: [
+          "ui-monospace",
+          "SFMono-Regular",
+          "Menlo",
+          "Monaco",
+          "Consolas",
+          '"Liberation Mono"',
+          '"Courier New"',
+          "monospace",
+        ],
+      },
+    },
+  },
+  plugins: [],
+};
+
+export default config;

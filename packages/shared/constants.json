@@ -1,0 +1,39 @@
+{
+  "task_statuses": [
+    "pending",
+    "queued",
+    "running",
+    "retrying",
+    "completed",
+    "failed",
+    "cancelled",
+    "interrupted"
+  ],
+  "live_room_statuses": [
+    "unknown",
+    "offline",
+    "live",
+    "check_failed"
+  ],
+  "queues": {
+    "parse": "aclex:queue:parse",
+    "download": "aclex:queue:download",
+    "live_monitor": "aclex:queue:live_monitor",
+    "recording": "aclex:queue:recording",
+    "media_postprocess": "aclex:queue:media_postprocess"
+  },
+  "pubsub": {
+    "task_events": "aclex:events:tasks"
+  },
+  "error_codes": {
+    "OK": "OK",
+    "INVALID_ARGUMENT": "INVALID_ARGUMENT",
+    "UNAUTHORIZED": "UNAUTHORIZED",
+    "FORBIDDEN": "FORBIDDEN",
+    "NOT_FOUND": "NOT_FOUND",
+    "CONFLICT": "CONFLICT",
+    "SSRF_BLOCKED": "SSRF_BLOCKED",
+    "QUOTA_EXCEEDED": "QUOTA_EXCEEDED",
+    "INTERNAL_ERROR": "INTERNAL_ERROR"
+  }
+}

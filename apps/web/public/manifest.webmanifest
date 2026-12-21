@@ -1,0 +1,30 @@
+{
+  "name": "Aclex — 媒体解析、下载与直播录制平台",
+  "short_name": "Aclex",
+  "description": "自托管媒体解析、视频图片下载与直播自动录制控制台。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#141414",
+  "background_color": "#141414",
+  "icons": [
+    {
+      "src": "/aclex-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/aclex-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/aclex-apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

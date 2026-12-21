@@ -1,0 +1,161 @@
+name: Cleanup packages
+
+# Prune old GHCR image versions for the 4 aclex-* packages.
+# Keeps: latest, v* release tags, and the 5 most recent sha-* builds.
+# Deletes: older sha-* versions and untagged digests, except any child
+# manifest digest still referenced by a kept version (multi-arch safety).
+
+on:
+  workflow_run:
+    workflows: ["Publish images"]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 1" # weekly, Monday 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only list what would be deleted, delete nothing"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cleanup-packages
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OWNER: ${{ github.repository_owner }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      DRY_RUN: ${{ inputs.dry_run || 'false' }}
+      KEEP_SHA: "5"
+      MIN_AGE_MINUTES: "60"
+    steps:
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prune old package versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import datetime, json, os, re, subprocess, sys, urllib.request, urllib.error
+
+          OWNER = os.environ["OWNER"]
+          TOKEN = os.environ["GH_TOKEN"]
+          DRY_RUN = os.environ.get("DRY_RUN", "false") == "true"
+          KEEP_SHA = int(os.environ.get("KEEP_SHA", "5"))
+          MIN_AGE_MINUTES = int(os.environ.get("MIN_AGE_MINUTES", "60"))
+          CUTOFF = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=MIN_AGE_MINUTES)
+          PACKAGES = [f"aclex-{s}" for s in
+                      ("api", "parser", "recorder", "web")]
+          API = "https://api.github.com"
+
+          def api(method, path):
+              req = urllib.request.Request(API + path, method=method, headers={
+                  "Authorization": f"Bearer {TOKEN}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              })
+              try:
+                  with urllib.request.urlopen(req) as resp:
+                      body = resp.read()
+                      return resp.status, json.loads(body) if body else None
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode(errors="replace")
+
+          def list_versions(pkg):
+              versions, page = [], 1
+              while True:
+                  status, data = api("GET",
+                      f"/users/{OWNER}/packages/container/{pkg}/versions"
+                      f"?per_page=100&page={page}")
+                  if status != 200:
+                      sys.exit(f"::error::{pkg}: list versions failed ({status}): {data}")
+                  versions.extend(data)
+                  if len(data) < 100:
+                      return versions
+                  page += 1
+
+          def tags_of(v):
+              return ((v.get("metadata") or {}).get("container") or {}).get("tags") or []
+
+          def child_digests(pkg, tag):
+              """Digests referenced by a kept tag's manifest list (multi-arch)."""
+              ref = f"ghcr.io/{OWNER}/{pkg}:{tag}"
+              out = subprocess.run(
+                  ["docker", "buildx", "imagetools", "inspect", "--raw", ref],
+                  capture_output=True, text=True)
+              if out.returncode != 0:
+                  sys.exit(f"::error::inspect {ref} failed: {out.stderr.strip()}")
+              manifest = json.loads(out.stdout)
+              return {m["digest"] for m in manifest.get("manifests", []) if "digest" in m}
+
+          total_deleted = 0
+          for pkg in PACKAGES:
+              versions = list_versions(pkg)
+              # Decide which tagged versions to keep.
+              keep_ids, sha_versions = set(), []
+              for v in versions:
+                  tags = tags_of(v)
+                  if "latest" in tags or any(re.match(r"^v\d", t) for t in tags):
+                      keep_ids.add(v["id"])
+                  if any(t.startswith("sha-") for t in tags):
+                      sha_versions.append(v)
+              sha_versions.sort(key=lambda v: v["created_at"], reverse=True)
+              keep_ids.update(v["id"] for v in sha_versions[:KEEP_SHA])
+
+              # Protect child manifest digests referenced by kept versions,
+              # so deleting untagged versions never breaks a kept image.
+              protected = set()
+              for v in versions:
+                  if v["id"] in keep_ids:
+                      protected.add(v["name"])  # the version's own digest
+                      for tag in tags_of(v):
+                          protected.update(child_digests(pkg, tag))
+
+              def is_recent(v):
+                  ts = v.get("created_at") or ""
+                  if not ts:
+                      return False
+                  try:
+                      dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                      return dt > CUTOFF
+                  except ValueError:
+                      return False
+
+              # Protect recently-pushed untagged digests so concurrent
+              # Publish images builds never lose an in-flight child digest.
+              candidates = [v for v in versions
+                            if v["id"] not in keep_ids and v["name"] not in protected and not is_recent(v)]
+              print(f"{pkg}: {len(versions)} versions, keep {len(keep_ids)} tagged, "
+                    f"protect {len(protected)} digests, delete {len(candidates)}")
+              for v in candidates:
+                  label = ",".join(tags_of(v)) or v["name"][:19]
+                  if DRY_RUN:
+                      print(f"  [dry-run] would delete {label} (id {v['id']})")
+                      continue
+                  status, data = api("DELETE",
+                      f"/users/{OWNER}/packages/container/{pkg}/versions/{v['id']}")
+                  if status in (204, 404):
+                      total_deleted += 1
+                      print(f"  deleted {label} (id {v['id']})")
+                  else:
+                      sys.exit(f"::error::{pkg}: delete {label} failed ({status}): {data}")
+
+          print(f"done: {'dry-run, nothing deleted' if DRY_RUN else f'{total_deleted} versions deleted'}")
+          PYEOF
