@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/gmliy/Aclex/actions/workflows/ci.yml"><img src="https://github.com/gmliy/Aclex/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/gmliy/Aclex/releases"><img src="https://img.shields.io/github/v/release/gmliy/Aclex" alt="Release"></a>
+  <a href="https://github.com/gmliy/Aclex/releases"><img src="https://img.shields.io/github/v/release/gmliy/Aclex?color=blue" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/gmliy/Aclex?cacheSeconds=86400" alt="License"></a>
   <a href="#quick-install"><img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker Compose"></a>
   <a href="https://github.com/gmliy/Aclex/wiki"><img src="https://img.shields.io/badge/Docs-Wiki-2ea44f" alt="Wiki"></a>
