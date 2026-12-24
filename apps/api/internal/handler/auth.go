@@ -274,7 +274,8 @@ func (s *Server) GetMe(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ListAPIKeys(w http.ResponseWriter, r *http.Request) {
 	uid := middleware.UserIDFromContext(r.Context())
 	rows, err := s.DB.Pool.Query(r.Context(), `
-		SELECT id::text, name, key_prefix, scopes, rate_limit_per_min, is_active, last_used_at, created_at
+		SELECT id::text, name, key_prefix, scopes, COALESCE(save_to, ''), COALESCE(save_dir, ''),
+		       rate_limit_per_min, is_active, last_used_at, created_at
 		FROM api_keys WHERE user_id = $1::uuid ORDER BY created_at DESC
 	`, uid)
 	if err != nil {
@@ -285,7 +286,7 @@ func (s *Server) ListAPIKeys(w http.ResponseWriter, r *http.Request) {
 	items := make([]models.APIKey, 0)
 	for rows.Next() {
 		var k models.APIKey
-		if err := rows.Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.Scopes, &k.RateLimitPerMin, &k.IsActive, &k.LastUsedAt, &k.CreatedAt); err != nil {
+		if err := rows.Scan(&k.ID, &k.Name, &k.KeyPrefix, &k.Scopes, &k.SaveTo, &k.SaveDir, &k.RateLimitPerMin, &k.IsActive, &k.LastUsedAt, &k.CreatedAt); err != nil {
 			s.Logger.Error("failed to scan api key row", "error", err)
 			response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to read api keys")
 			return
@@ -306,7 +307,9 @@ func (s *Server) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name            string   `json:"name"`
 		Scopes          []string `json:"scopes"`
-		RateLimitPerMin int      `json:"rate_limit_per_min"`
+		SaveTo          string   `json:"save_to"`
+		SaveDir         string   `json:"save_dir"`
+		RateLimitPerMin *int     `json:"rate_limit_per_min"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "name is required")
@@ -325,14 +328,14 @@ func (s *Server) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	for _, sc := range req.Scopes {
 		sc = strings.TrimSpace(sc)
 		switch sc {
-		case "read", "write":
+		case "read", "write", middleware.ScopeParse:
 		case "admin":
 			if role != "admin" {
 				response.Error(w, http.StatusForbidden, response.CodeForbidden, "only administrators can create API keys with admin scope")
 				return
 			}
 		default:
-			response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid scope: must be read, write, or admin")
+			response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid scope: must be parse, read, write, or admin")
 			return
 		}
 		if _, dup := seenScopes[sc]; !dup {
@@ -341,10 +344,22 @@ func (s *Server) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	req.Scopes = validScopes
-	if req.RateLimitPerMin <= 0 {
-		req.RateLimitPerMin = 60
-	} else if req.RateLimitPerMin > 600 {
-		req.RateLimitPerMin = 600
+	saveTo, saveDir, bindErr := normalizeAPIKeySaveBinding(req.SaveTo, req.SaveDir)
+	if bindErr != nil {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, bindErr.Error())
+		return
+	}
+	// Omitted rate limit defaults to 60/min; an explicit 0 means
+	// unlimited, for a parse key shared with many people. The middleware
+	// limiter already treats limit <= 0 as unlimited.
+	rateLimitPerMin := 60
+	if req.RateLimitPerMin != nil {
+		rateLimitPerMin = *req.RateLimitPerMin
+	}
+	if rateLimitPerMin < 0 {
+		rateLimitPerMin = 0
+	} else if rateLimitPerMin > 10000 {
+		rateLimitPerMin = 10000
 	}
 	rawKey, prefix, hash, err := security.GenerateAPIKey()
 	if err != nil {
@@ -353,10 +368,10 @@ func (s *Server) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	}
 	var id string
 	err = s.DB.Pool.QueryRow(r.Context(), `
-		INSERT INTO api_keys (user_id, name, key_prefix, key_hash, scopes, rate_limit_per_min)
-		VALUES ($1::uuid, $2, $3, $4, $5, $6)
+		INSERT INTO api_keys (user_id, name, key_prefix, key_hash, scopes, save_to, save_dir, rate_limit_per_min)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id::text
-	`, uid, req.Name, prefix, hash, req.Scopes, req.RateLimitPerMin).Scan(&id)
+	`, uid, req.Name, prefix, hash, req.Scopes, saveTo, saveDir, rateLimitPerMin).Scan(&id)
 	if err != nil {
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to store api key")
 		return
@@ -370,12 +385,75 @@ func (s *Server) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	response.Created(w, map[string]any{
-		"id":         id,
-		"name":       req.Name,
-		"key_prefix": prefix,
-		"api_key":    rawKey,
-		"note":       "Save this API key now; it will not be displayed again.",
+		"id":                 id,
+		"name":               req.Name,
+		"key_prefix":         prefix,
+		"api_key":            rawKey,
+		"scopes":             req.Scopes,
+		"save_to":            saveTo,
+		"save_dir":           saveDir,
+		"rate_limit_per_min": rateLimitPerMin,
+		"note":               "Save this API key now; it will not be displayed again.",
 	})
+}
+
+// normalizeAPIKeySaveBinding validates the save destination bound to a key
+// at creation time. saveTo "" follows the owner's global Shortcuts auto-save
+// setting, "none" is phone-only, and local/openlist/r2/s3/default pin the
+// destination so a leaked key cannot redirect saves elsewhere. saveDir is
+// the bound OpenList directory or object-storage prefix.
+func normalizeAPIKeySaveBinding(rawSaveTo, rawSaveDir string) (string, string, error) {
+	saveTo := strings.ToLower(strings.TrimSpace(rawSaveTo))
+	saveDir := strings.TrimSpace(rawSaveDir)
+	if utf8.RuneCountInString(saveDir) > 512 {
+		return "", "", errors.New("save_dir must be at most 512 characters")
+	}
+	switch saveTo {
+	case "", "none":
+		return saveTo, "", nil
+	case "local", "default", "openlist", "r2", "s3":
+	default:
+		if norm := normalizeStorageTarget(saveTo); norm != "" && norm != "invalid" {
+			saveTo = norm
+			break
+		}
+		return "", "", errors.New("save_to must be empty, none, local, openlist, r2, s3, or default")
+	}
+	if saveDir == "" {
+		return saveTo, "", nil
+	}
+	switch saveTo {
+	case "openlist":
+		cleaned, err := validateOpenListDir(saveDir)
+		if err != nil {
+			return "", "", errors.New("save_dir invalid: " + err.Error())
+		}
+		return saveTo, cleaned, nil
+	case "r2", "s3":
+		cleaned, err := validateObjectPrefix(saveDir)
+		if err != nil {
+			return "", "", errors.New("save_dir invalid: " + err.Error())
+		}
+		return saveTo, cleaned, nil
+	case "default":
+		// "default" may resolve to any backend; a leading-slash directory
+		// works for OpenList, a plain prefix for object storage. Accept
+		// either shape here and let the resolver validate at save time.
+		if strings.HasPrefix(saveDir, "/") {
+			cleaned, err := validateOpenListDir(saveDir)
+			if err != nil {
+				return "", "", errors.New("save_dir invalid: " + err.Error())
+			}
+			return saveTo, cleaned, nil
+		}
+		cleaned, err := validateObjectPrefix(saveDir)
+		if err != nil {
+			return "", "", errors.New("save_dir invalid: " + err.Error())
+		}
+		return saveTo, cleaned, nil
+	default: // local: no directory binding
+		return saveTo, "", nil
+	}
 }
 
 func (s *Server) DeleteAPIKey(w http.ResponseWriter, r *http.Request) {
@@ -400,43 +478,43 @@ func (s *Server) DeleteAPIKey(w http.ResponseWriter, r *http.Request) {
 func (s *Server) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 	uid := middleware.UserIDFromContext(r.Context())
 	var resp struct {
-		DefaultVideoQuality     string          `json:"default_video_quality"`
-		DefaultVideoFormat      string          `json:"default_video_format"`
-		DefaultAudioFormat      string          `json:"default_audio_format"`
-		MaxConcurrentDownloads  int             `json:"max_concurrent_downloads"`
-		MaxConcurrentRecordings int             `json:"max_concurrent_recordings"`
-		AutoDownloadCover       bool            `json:"auto_download_cover"`
-		AutoDownloadSubtitles   bool            `json:"auto_download_subtitles"`
-		StorageBackend          string          `json:"storage_backend"`
-		StorageDeleteLocal      bool            `json:"storage_delete_local"`
-		WebhookURL              *string         `json:"webhook_url,omitempty"`
-		RecordingSegmentMinutes int             `json:"recording_segment_minutes"`
-		MaxRecordingMinutes     int             `json:"max_recording_minutes"`
-		ParserConcurrency       int             `json:"parser_concurrency"`
-		MediaWorkerConcurrency  int             `json:"media_worker_concurrency"`
-		S3Endpoint              string          `json:"s3_endpoint"`
-		S3Region                string          `json:"s3_region"`
-		S3Bucket                string          `json:"s3_bucket"`
-		S3AccessKey             string          `json:"s3_access_key"`
-		S3SecretKey             string          `json:"s3_secret_key"`
-		S3HasSecret             bool            `json:"s3_has_secret"`
-		S3PublicURL             string          `json:"s3_public_url"`
-		S3Prefix                string          `json:"s3_prefix"`
-		S3Configured            bool            `json:"s3_configured"`
-		R2Endpoint              string          `json:"r2_endpoint"`
-		R2Region                string          `json:"r2_region"`
-		R2Bucket                string          `json:"r2_bucket"`
-		R2AccessKey             string          `json:"r2_access_key"`
-		R2SecretKey             string          `json:"r2_secret_key"`
-		R2HasSecret             bool            `json:"r2_has_secret"`
-		R2PublicURL             string          `json:"r2_public_url"`
-		R2Prefix                string          `json:"r2_prefix"`
-		R2Configured            bool            `json:"r2_configured"`
-		OpenListURL             string          `json:"openlist_url"`
-		OpenListUsername        string          `json:"openlist_username"`
-		OpenListHasPassword     bool            `json:"openlist_has_password"`
-		OpenListDefaultDir      string          `json:"openlist_default_dir"`
-		OpenListConfigured      bool            `json:"openlist_configured"`
+		DefaultVideoQuality        string          `json:"default_video_quality"`
+		DefaultVideoFormat         string          `json:"default_video_format"`
+		DefaultAudioFormat         string          `json:"default_audio_format"`
+		MaxConcurrentDownloads     int             `json:"max_concurrent_downloads"`
+		MaxConcurrentRecordings    int             `json:"max_concurrent_recordings"`
+		AutoDownloadCover          bool            `json:"auto_download_cover"`
+		AutoDownloadSubtitles      bool            `json:"auto_download_subtitles"`
+		StorageBackend             string          `json:"storage_backend"`
+		StorageDeleteLocal         bool            `json:"storage_delete_local"`
+		WebhookURL                 *string         `json:"webhook_url,omitempty"`
+		RecordingSegmentMinutes    int             `json:"recording_segment_minutes"`
+		MaxRecordingMinutes        int             `json:"max_recording_minutes"`
+		ParserConcurrency          int             `json:"parser_concurrency"`
+		MediaWorkerConcurrency     int             `json:"media_worker_concurrency"`
+		S3Endpoint                 string          `json:"s3_endpoint"`
+		S3Region                   string          `json:"s3_region"`
+		S3Bucket                   string          `json:"s3_bucket"`
+		S3AccessKey                string          `json:"s3_access_key"`
+		S3SecretKey                string          `json:"s3_secret_key"`
+		S3HasSecret                bool            `json:"s3_has_secret"`
+		S3PublicURL                string          `json:"s3_public_url"`
+		S3Prefix                   string          `json:"s3_prefix"`
+		S3Configured               bool            `json:"s3_configured"`
+		R2Endpoint                 string          `json:"r2_endpoint"`
+		R2Region                   string          `json:"r2_region"`
+		R2Bucket                   string          `json:"r2_bucket"`
+		R2AccessKey                string          `json:"r2_access_key"`
+		R2SecretKey                string          `json:"r2_secret_key"`
+		R2HasSecret                bool            `json:"r2_has_secret"`
+		R2PublicURL                string          `json:"r2_public_url"`
+		R2Prefix                   string          `json:"r2_prefix"`
+		R2Configured               bool            `json:"r2_configured"`
+		OpenListURL                string          `json:"openlist_url"`
+		OpenListUsername           string          `json:"openlist_username"`
+		OpenListHasPassword        bool            `json:"openlist_has_password"`
+		OpenListDefaultDir         string          `json:"openlist_default_dir"`
+		OpenListConfigured         bool            `json:"openlist_configured"`
 		ShortcutSaveTo             string          `json:"shortcut_save_to"`
 		ShortcutDeleteLocal        bool            `json:"shortcut_delete_local"`
 		TelegramEnabled            bool            `json:"telegram_enabled"`
@@ -591,38 +669,38 @@ func (s *Server) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateUserSettingsRequest struct {
-	DefaultVideoQuality     string  `json:"default_video_quality"`
-	DefaultVideoFormat      string  `json:"default_video_format"`
-	DefaultAudioFormat      string  `json:"default_audio_format"`
-	MaxConcurrentDownloads  int     `json:"max_concurrent_downloads"`
-	MaxConcurrentRecordings int     `json:"max_concurrent_recordings"`
-	AutoDownloadCover       bool    `json:"auto_download_cover"`
-	AutoDownloadSubtitles   bool    `json:"auto_download_subtitles"`
-	StorageBackend          string  `json:"storage_backend"`
-	StorageDeleteLocal      *bool   `json:"storage_delete_local"`
-	WebhookURL              *string `json:"webhook_url"`
-	RecordingSegmentMinutes *int    `json:"recording_segment_minutes"`
-	MaxRecordingMinutes     *int    `json:"max_recording_minutes"`
-	ParserConcurrency       *int    `json:"parser_concurrency"`
-	MediaWorkerConcurrency  *int    `json:"media_worker_concurrency"`
-	S3Endpoint              *string `json:"s3_endpoint"`
-	S3Region                *string `json:"s3_region"`
-	S3Bucket                *string `json:"s3_bucket"`
-	S3AccessKey             *string `json:"s3_access_key"`
-	S3SecretKey             *string `json:"s3_secret_key"`
-	S3PublicURL             *string `json:"s3_public_url"`
-	S3Prefix                *string `json:"s3_prefix"`
-	R2Endpoint              *string `json:"r2_endpoint"`
-	R2Region                *string `json:"r2_region"`
-	R2Bucket                *string `json:"r2_bucket"`
-	R2AccessKey             *string `json:"r2_access_key"`
-	R2SecretKey             *string `json:"r2_secret_key"`
-	R2PublicURL             *string `json:"r2_public_url"`
-	R2Prefix                *string `json:"r2_prefix"`
-	OpenListURL             *string `json:"openlist_url"`
-	OpenListUsername        *string `json:"openlist_username"`
-	OpenListPassword        *string `json:"openlist_password"`
-	OpenListDefaultDir      *string `json:"openlist_default_dir"`
+	DefaultVideoQuality        string  `json:"default_video_quality"`
+	DefaultVideoFormat         string  `json:"default_video_format"`
+	DefaultAudioFormat         string  `json:"default_audio_format"`
+	MaxConcurrentDownloads     int     `json:"max_concurrent_downloads"`
+	MaxConcurrentRecordings    int     `json:"max_concurrent_recordings"`
+	AutoDownloadCover          bool    `json:"auto_download_cover"`
+	AutoDownloadSubtitles      bool    `json:"auto_download_subtitles"`
+	StorageBackend             string  `json:"storage_backend"`
+	StorageDeleteLocal         *bool   `json:"storage_delete_local"`
+	WebhookURL                 *string `json:"webhook_url"`
+	RecordingSegmentMinutes    *int    `json:"recording_segment_minutes"`
+	MaxRecordingMinutes        *int    `json:"max_recording_minutes"`
+	ParserConcurrency          *int    `json:"parser_concurrency"`
+	MediaWorkerConcurrency     *int    `json:"media_worker_concurrency"`
+	S3Endpoint                 *string `json:"s3_endpoint"`
+	S3Region                   *string `json:"s3_region"`
+	S3Bucket                   *string `json:"s3_bucket"`
+	S3AccessKey                *string `json:"s3_access_key"`
+	S3SecretKey                *string `json:"s3_secret_key"`
+	S3PublicURL                *string `json:"s3_public_url"`
+	S3Prefix                   *string `json:"s3_prefix"`
+	R2Endpoint                 *string `json:"r2_endpoint"`
+	R2Region                   *string `json:"r2_region"`
+	R2Bucket                   *string `json:"r2_bucket"`
+	R2AccessKey                *string `json:"r2_access_key"`
+	R2SecretKey                *string `json:"r2_secret_key"`
+	R2PublicURL                *string `json:"r2_public_url"`
+	R2Prefix                   *string `json:"r2_prefix"`
+	OpenListURL                *string `json:"openlist_url"`
+	OpenListUsername           *string `json:"openlist_username"`
+	OpenListPassword           *string `json:"openlist_password"`
+	OpenListDefaultDir         *string `json:"openlist_default_dir"`
 	ShortcutSaveTo             *string `json:"shortcut_save_to"`
 	ShortcutDeleteLocal        *bool   `json:"shortcut_delete_local"`
 	TelegramEnabled            *bool   `json:"telegram_enabled"`

@@ -45,6 +45,7 @@ interface UnifiedTask {
   id: string;
   title: string;
   status: string;
+  stage?: string;
   progress: number;
   duration_seconds?: number;
   file_size_bytes?: number;
@@ -90,6 +91,12 @@ function uploadProviderLabel(provider: string | undefined, t: (zh: string, en: s
 
 function taskProgressLabel(task: UnifiedTask, t: (zh: string, en: string) => string): string {
   if (task.task_type === "recording") {
+    if (task.status === "running" && task.stage === "finalizing") {
+      return `${t("合并保存中 · ", "Merging · ")}${formatRecordingDuration(task.duration_seconds, t)} · ${formatBytes(task.file_size_bytes)}`;
+    }
+    if (task.status === "running" && task.stage === "stopping") {
+      return `${t("停止中 · ", "Stopping · ")}${formatRecordingDuration(task.duration_seconds, t)} · ${formatBytes(task.file_size_bytes)}`;
+    }
     const prefix = task.status === "running" ? t("已录 ", "Recorded ") : t("时长 ", "Duration ");
     return `${prefix}${formatRecordingDuration(task.duration_seconds, t)} · ${formatBytes(task.file_size_bytes)}`;
   }
@@ -229,6 +236,12 @@ function UploadLiveMeta({
 
 function TaskStatusBadge({ task, t }: { task: UnifiedTask; t: (zh: string, en: string) => string }) {
   if (task.status === "running" && task.task_type === "recording") {
+    if (task.stage === "finalizing") {
+      return <StatusBadge status="finalizing" label={t("合并保存中", "Merging")} />;
+    }
+    if (task.stage === "stopping") {
+      return <StatusBadge status="stopping" label={t("停止中", "Stopping")} />;
+    }
     return <StatusBadge status="recording" label={t("录制中", "Recording")} />;
   }
   if (task.status === "running" && task.task_type === "upload") {

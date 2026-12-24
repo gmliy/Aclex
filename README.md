@@ -81,15 +81,15 @@ aclex openlist  # 一键将 OpenList 容器接入 Aclex 内网
 
 ## 快捷指令 5 步上手
 
-获取 API Key（`aclex apikey iPhone` 或在后台「系统设置 → API 密钥管理」创建），在 iPhone「快捷指令」开启 **在共享表单中显示**（只勾 URL 和文本，无输入时选获取剪贴板），添加 5 个动作即可：
+获取 API Key（`aclex apikey iPhone` 或在后台「系统设置 → API 密钥管理」创建「仅解析」类型，可同时绑定保存位置如 OpenList 指定目录；仅解析密钥看不到媒体库、删不了东西，适合填进快捷指令），在 iPhone「快捷指令」开启 **在共享表单中显示**（只勾 URL 和文本，无输入时选获取剪贴板），添加 5 个动作即可：
 
 1. **获取 URL 内容**：URL 填 `https://你的域名/api/v1/parser/auto`，方法选 **`POST`**，标头加 `X-API-Key` = `aclex_live_你的密钥`，JSON 请求体填 `url` = **快捷指令输入**、`media_kind` = `auto`、`live_photo_mode` = `video`。
-2. **获取词典值**：键直接填 `data.download_urls`。
+2. **获取词典值**：键直接填 `data.preferred_download_urls`（直链优先：抖音/快手/皮皮虾/微博直接从平台 CDN 下载不占服务器流量，其余自动中转；旧版用的 `data.download_urls` 仍可用）。
 3. **重复每一项**：对象自动连第 2 步。
-4. **获取 URL 内容**（循环内）：URL 选 **重复项目**（默认 GET，链接自带签名票据无需标头）。
+4. **获取 URL 内容**（循环内）：URL 选 **重复项目**（默认 GET；微博直链需在标头加 `Referer: https://weibo.com/`，其他平台带上也无害）。直链失败自动回退中转的改法见 Wiki「方案 E」。
 5. **存储到相簿**（循环内）：存入「最近项目」。
 
-> 完整 29 个返回字段字典、**标题 / 作者 / 数量 / 分辨率 / 文件大小**完整通知搭建、**iOS 原生 LIVE 实况角标（Actions）**、**安卓动态照片**与 **ZIP 归档**教程请见 Wiki：**[苹果快捷指令与 API 指南](https://github.com/gmliy/Aclex/wiki/苹果快捷指令与API指南)**。
+> 完整返回字段字典（含直链优先与回退字段）、**标题 / 作者 / 数量 / 分辨率 / 文件大小**完整通知搭建、**iOS 原生 LIVE 实况角标（Actions）**、**安卓动态照片**与 **ZIP 归档**教程请见 Wiki：**[苹果快捷指令与 API 指南](https://github.com/gmliy/Aclex/wiki/苹果快捷指令与API指南)**。
 
 ## 架构与文档
 

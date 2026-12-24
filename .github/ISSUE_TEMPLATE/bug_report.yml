@@ -10,7 +10,7 @@ body:
     id: version
     attributes:
       label: Aclex 版本
-      description: 例如 v0.1.0，不确定可填安装日期
+      description: 例如 v0.2.0，不确定可填安装日期
     validations:
       required: true
   - type: dropdown

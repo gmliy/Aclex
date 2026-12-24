@@ -2,7 +2,7 @@
 # Runtime configuration for Aclex services is driven by environment variables in `.env`.
 app:
   name: Aclex
-  version: "0.1.0"
+  version: "0.2.0"
   architecture: modular-monolith-with-workers
 
 queues:

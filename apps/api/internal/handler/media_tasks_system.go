@@ -783,11 +783,17 @@ func (s *Server) InternalRegisterMediaFile(w http.ResponseWriter, r *http.Reques
 func (s *Server) ListUnifiedTasks(w http.ResponseWriter, r *http.Request) {
 	uid := middleware.UserIDFromContext(r.Context())
 	rows, err := s.DB.Pool.Query(r.Context(), `
-		SELECT task_type, id::text, title, status::text, progress, duration_seconds, file_size_bytes, streamer_name, media_file_id, platform_code, error_message, created_at, updated_at, file_name, upload_speed_bps, uploaded_bytes, upload_provider, upload_stage, author_url, author_id, source_url, avatar_proxy_path
+		SELECT task_type, id::text, title, status::text, stage, progress, duration_seconds, file_size_bytes, streamer_name, media_file_id, platform_code, error_message, created_at, updated_at, file_name, upload_speed_bps, uploaded_bytes, upload_provider, upload_stage, author_url, author_id, source_url, avatar_proxy_path
 		FROM (
 			SELECT 'recording' AS task_type, rs.id,
 			       COALESCE(NULLIF(rs.stream_title, ''), lr.streamer_name, rs.live_room_id::text) AS title,
-			       rs.status::text AS status, 0::double precision AS progress, rs.duration_seconds, rs.file_size_bytes,
+			       rs.status::text AS status,
+			       CASE
+			           WHEN rs.status = 'running' AND rs.ended_at IS NOT NULL THEN 'finalizing'
+			           WHEN rs.status = 'running' THEN 'recording'
+			           ELSE NULL
+			       END::text AS stage,
+			       0::double precision AS progress, rs.duration_seconds, rs.file_size_bytes,
 			       lr.streamer_name,
 			       COALESCE(rs.final_media_file_id, mf_rec.id)::text AS media_file_id,
 			       lr.platform_code, rs.error_message, rs.created_at, rs.updated_at,
@@ -811,6 +817,7 @@ func (s *Server) ListUnifiedTasks(w http.ResponseWriter, r *http.Request) {
 			SELECT 'upload' AS task_type, mf.id,
 			       COALESCE(NULLIF(rs_up.stream_title, ''), mf.title) AS title,
 			       CASE mf.upload_status WHEN 'uploading' THEN 'running' WHEN 'synced' THEN 'completed' ELSE 'failed' END::text AS status,
+			       NULL::text AS stage,
 			       COALESCE(
 			           (mf.metadata->'upload'->>'progress')::double precision,
 			           (mf.metadata->'openlist'->>'progress')::double precision,
@@ -890,6 +897,7 @@ func (s *Server) ListUnifiedTasks(w http.ResponseWriter, r *http.Request) {
 		ID              string    `json:"id"`
 		Title           string    `json:"title"`
 		Status          string    `json:"status"`
+		Stage           *string   `json:"stage,omitempty"`
 		Progress        float64   `json:"progress"`
 		DurationSeconds int64     `json:"duration_seconds"`
 		FileSizeBytes   int64     `json:"file_size_bytes"`
@@ -912,10 +920,16 @@ func (s *Server) ListUnifiedTasks(w http.ResponseWriter, r *http.Request) {
 	items := make([]UnifiedTask, 0)
 	for rows.Next() {
 		var u UnifiedTask
-		if err := rows.Scan(&u.TaskType, &u.ID, &u.Title, &u.Status, &u.Progress, &u.DurationSeconds, &u.FileSizeBytes, &u.StreamerName, &u.MediaFileID, &u.PlatformCode, &u.ErrorMessage, &u.CreatedAt, &u.UpdatedAt, &u.FileName, &u.UploadSpeedBps, &u.UploadedBytes, &u.UploadProvider, &u.UploadStage, &u.AuthorURL, &u.AuthorID, &u.SourceURL, &u.AvatarProxyPath); err != nil {
+		if err := rows.Scan(&u.TaskType, &u.ID, &u.Title, &u.Status, &u.Stage, &u.Progress, &u.DurationSeconds, &u.FileSizeBytes, &u.StreamerName, &u.MediaFileID, &u.PlatformCode, &u.ErrorMessage, &u.CreatedAt, &u.UpdatedAt, &u.FileName, &u.UploadSpeedBps, &u.UploadedBytes, &u.UploadProvider, &u.UploadStage, &u.AuthorURL, &u.AuthorID, &u.SourceURL, &u.AvatarProxyPath); err != nil {
 			s.Logger.Error("failed to scan unified task row", "error", err)
 			response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to read unified tasks")
 			return
+		}
+		if u.TaskType == "recording" && u.Status == "running" && (u.Stage == nil || *u.Stage != "finalizing") {
+			if s.Queue != nil && s.Queue.GetTaskControl(r.Context(), u.ID) == "stop" {
+				st := "stopping"
+				u.Stage = &st
+			}
 		}
 		if u.TaskType == "upload" && u.Status == "running" {
 			if live, ok := s.getUploadMetric(u.ID); ok {
@@ -1042,7 +1056,7 @@ func (s *Server) SystemOverview(w http.ResponseWriter, r *http.Request) {
 		     + (SELECT COUNT(*) FROM media_files WHERE user_id = $1::uuid AND upload_status = 'uploading')
 		     + (SELECT COUNT(*) FROM recording_sessions WHERE user_id = $1::uuid AND status IN ('queued','running','retrying'))
 	`, uid).Scan(&runningTasks)
-	_ = s.DB.Pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM recording_sessions WHERE user_id = $1::uuid AND status IN ('queued','running','retrying')`, uid).Scan(&activeRecordings)
+	_ = s.DB.Pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM recording_sessions WHERE user_id = $1::uuid AND status IN ('queued','running','retrying') AND ended_at IS NULL`, uid).Scan(&activeRecordings)
 	_ = s.DB.Pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM media_files WHERE user_id = $1::uuid`, uid).Scan(&totalMediaFiles)
 
 	var storageBytes, diskFiles int64
@@ -1057,6 +1071,7 @@ func (s *Server) SystemOverview(w http.ResponseWriter, r *http.Request) {
 	// admin-only; other users get their own counts and zeroed fields.
 	isAdmin := role == "admin"
 	var diskTotalBytes, diskFreeBytes, diskUsedBytes uint64
+	var recDiskTotalBytes, recDiskFreeBytes, recDiskUsedBytes uint64
 	if isAdmin {
 		var st syscall.Statfs_t
 		if err := syscall.Statfs(s.Cfg.StorageRoot, &st); err == nil {
@@ -1065,6 +1080,17 @@ func (s *Server) SystemOverview(w http.ResponseWriter, r *http.Request) {
 			diskFreeBytes = st.Bavail * bsize
 			if diskTotalBytes >= diskFreeBytes {
 				diskUsedBytes = diskTotalBytes - diskFreeBytes
+			}
+			// Recordings may be on a separate disk; report it apart
+			// from the system disk instead of hiding it.
+			var rst syscall.Statfs_t
+			if err := syscall.Statfs(filepath.Join(s.Cfg.StorageRoot, "recordings"), &rst); err == nil && sameDevice(s.Cfg.StorageRoot, filepath.Join(s.Cfg.StorageRoot, "recordings")) == false {
+				rbsize := uint64(rst.Bsize)
+				recDiskTotalBytes = rst.Blocks * rbsize
+				recDiskFreeBytes = rst.Bavail * rbsize
+				if recDiskTotalBytes >= recDiskFreeBytes {
+					recDiskUsedBytes = recDiskTotalBytes - recDiskFreeBytes
+				}
 			}
 		}
 	}
@@ -1092,23 +1118,26 @@ func (s *Server) SystemOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	response.OK(w, map[string]any{
-		"today_parses":         todayParses,
-		"running_tasks":        runningTasks,
-		"active_recordings":    activeRecordings,
-		"total_media_files":    totalMediaFiles,
-		"storage_used_bytes":   storageBytes,
-		"storage_disk_files":   diskFiles,
-		"disk_total_bytes":     diskTotalBytes,
-		"disk_used_bytes":      diskUsedBytes,
-		"disk_free_bytes":      diskFreeBytes,
-		"storage_backend":      storageBackend,
-		"storage_delete_local": storageDeleteLocal,
-		"s3_configured":        s3Configured,
-		"r2_configured":        r2Configured,
-		"openlist_configured":  openlistConfigured,
-		"queues":               overviewQueues(s, r, isAdmin),
-		"containers":           overviewContainers(r, isAdmin),
-		"runtime":              overviewRuntime(s, &mem, isAdmin),
+		"today_parses":                todayParses,
+		"running_tasks":               runningTasks,
+		"active_recordings":           activeRecordings,
+		"total_media_files":           totalMediaFiles,
+		"storage_used_bytes":          storageBytes,
+		"storage_disk_files":          diskFiles,
+		"disk_total_bytes":            diskTotalBytes,
+		"disk_used_bytes":             diskUsedBytes,
+		"disk_free_bytes":             diskFreeBytes,
+		"recordings_disk_total_bytes": recDiskTotalBytes,
+		"recordings_disk_used_bytes":  recDiskUsedBytes,
+		"recordings_disk_free_bytes":  recDiskFreeBytes,
+		"storage_backend":             storageBackend,
+		"storage_delete_local":        storageDeleteLocal,
+		"s3_configured":               s3Configured,
+		"r2_configured":               r2Configured,
+		"openlist_configured":         openlistConfigured,
+		"queues":                      overviewQueues(s, r, isAdmin),
+		"containers":                  overviewContainers(r, isAdmin),
+		"runtime":                     overviewRuntime(s, &mem, isAdmin),
 	})
 }
 

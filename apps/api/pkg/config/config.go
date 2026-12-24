@@ -78,7 +78,7 @@ func Load() *Config {
 	}
 	return &Config{
 		AppEnv:                    getEnv("APP_ENV", "development"),
-		AppVersion:                getEnv("APP_VERSION", "0.1.0"),
+		AppVersion:                getEnv("APP_VERSION", "0.2.0"),
 		LogLevel:                  getEnv("LOG_LEVEL", "info"),
 		APIHost:                   strings.TrimSpace(getEnv("API_HOST", "0.0.0.0")),
 		APIPort:                   strings.TrimSpace(getEnv("API_PORT", "8080")),

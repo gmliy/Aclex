@@ -77,6 +77,9 @@ interface OverviewData {
   disk_total_bytes?: number;
   disk_used_bytes?: number;
   disk_free_bytes?: number;
+  recordings_disk_total_bytes?: number;
+  recordings_disk_used_bytes?: number;
+  recordings_disk_free_bytes?: number;
   storage_backend: string;
   storage_delete_local?: boolean;
   s3_configured: boolean;
@@ -109,6 +112,7 @@ interface UnifiedTask {
   id: string;
   title: string;
   status: string;
+  stage?: string;
   progress: number;
   file_size_bytes?: number;
   upload_speed_bps?: number;
@@ -136,6 +140,12 @@ function uploadProviderBadge(provider?: string): string {
 
 function TaskStatusBadge({ task, t }: { task: UnifiedTask; t: (zh: string, en: string) => string }) {
   if (task.status === "running" && task.task_type === "recording") {
+    if (task.stage === "finalizing") {
+      return <StatusBadge status="finalizing" label={t("合并保存中", "Merging")} />;
+    }
+    if (task.stage === "stopping") {
+      return <StatusBadge status="stopping" label={t("停止中", "Stopping")} />;
+    }
     return <StatusBadge status="recording" label={t("录制中", "Recording")} />;
   }
   if (task.status === "running" && task.task_type === "upload") {
@@ -492,10 +502,18 @@ export default function DashboardPage() {
               </div>
               <div className="text-[11px] text-fg-muted truncate tabular-nums">
                 {t(
-                  `磁盘 ${formatBytes(overview.disk_used_bytes || 0)} / ${formatBytes(overview.disk_total_bytes)}`,
-                  `Disk ${formatBytes(overview.disk_used_bytes || 0)} / ${formatBytes(overview.disk_total_bytes)}`
+                  `系统盘 ${formatBytes(overview.disk_used_bytes || 0)} / ${formatBytes(overview.disk_total_bytes)}`,
+                  `System disk ${formatBytes(overview.disk_used_bytes || 0)} / ${formatBytes(overview.disk_total_bytes)}`
                 )}
               </div>
+              {overview.recordings_disk_total_bytes ? (
+                <div className="text-[11px] text-fg-muted truncate tabular-nums">
+                  {t(
+                    `录制盘 ${formatBytes(overview.recordings_disk_used_bytes || 0)} / ${formatBytes(overview.recordings_disk_total_bytes)}`,
+                    `Recordings disk ${formatBytes(overview.recordings_disk_used_bytes || 0)} / ${formatBytes(overview.recordings_disk_total_bytes)}`
+                  )}
+                </div>
+              ) : null}
             </div>
           ) : (
             <div className="mt-1 text-[11px] text-fg-muted">{storageSummary}</div>

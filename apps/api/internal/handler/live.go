@@ -496,7 +496,10 @@ func (s *Server) CreateLiveRoom(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if existing.MonitorEnabled {
-				_ = s.Queue.Enqueue(r.Context(), queue.QueueLiveMonitor, map[string]any{
+				// Explicit user action (re-adding a room): bypass the dedupe
+				// window so the check actually runs even if the scheduler
+				// enqueued this room moments ago.
+				_ = s.Queue.EnqueueForce(r.Context(), queue.QueueLiveMonitor, map[string]any{
 					"live_room_id":  existing.ID,
 					"user_id":       uid,
 					"platform_code": existing.PlatformCode,
@@ -519,7 +522,9 @@ func (s *Server) CreateLiveRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if monitorEnabled {
-		_ = s.Queue.Enqueue(r.Context(), queue.QueueLiveMonitor, map[string]any{
+		// Explicit user action (creating a room): bypass the dedupe window so
+		// the first check runs immediately.
+		_ = s.Queue.EnqueueForce(r.Context(), queue.QueueLiveMonitor, map[string]any{
 			"live_room_id":  rm.ID,
 			"user_id":       uid,
 			"platform_code": rm.PlatformCode,
@@ -535,6 +540,16 @@ func (s *Server) CreateLiveRoom(w http.ResponseWriter, r *http.Request) {
 		Status:    rm.LiveStatus,
 	})
 	response.Created(w, rm)
+}
+
+func clampCheckIntervalSeconds(v int) int {
+	if v < 15 {
+		return 15
+	}
+	if v > 86400 {
+		return 86400
+	}
+	return v
 }
 
 func (s *Server) UpdateLiveRoom(w http.ResponseWriter, r *http.Request) {
@@ -556,13 +571,8 @@ func (s *Server) UpdateLiveRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.CheckIntervalSeconds != nil {
-		if *req.CheckIntervalSeconds < 15 {
-			v := 15
-			req.CheckIntervalSeconds = &v
-		} else if *req.CheckIntervalSeconds > 86400 {
-			v := 86400
-			req.CheckIntervalSeconds = &v
-		}
+		v := clampCheckIntervalSeconds(*req.CheckIntervalSeconds)
+		req.CheckIntervalSeconds = &v
 	}
 	if req.StreamerName != nil {
 		trimmed := strings.TrimSpace(*req.StreamerName)
@@ -581,6 +591,7 @@ func (s *Server) UpdateLiveRoom(w http.ResponseWriter, r *http.Request) {
 	}
 	var platformCode, roomURL string
 	var monitorEnabled, autoRecord bool
+	var checkIntervalSeconds int
 	err := s.DB.Pool.QueryRow(r.Context(), `
 		UPDATE live_rooms
 		SET streamer_name = COALESCE($3, streamer_name),
@@ -588,11 +599,16 @@ func (s *Server) UpdateLiveRoom(w http.ResponseWriter, r *http.Request) {
 		    auto_record = COALESCE($5, auto_record),
 		    check_interval_seconds = COALESCE($6, check_interval_seconds),
 		    record_rules = COALESCE($7::jsonb, record_rules),
-		    next_check_at = CASE WHEN COALESCE($4, FALSE) = TRUE THEN NOW() ELSE next_check_at END
+		    next_check_at = CASE
+		        WHEN COALESCE($4, FALSE) = TRUE THEN NOW()
+		        WHEN $6 IS NOT NULL AND COALESCE($4, monitor_enabled) = TRUE THEN
+		            GREATEST(NOW(), COALESCE(last_checked_at, NOW()) + make_interval(secs => GREATEST($6, 15)))
+		        ELSE next_check_at
+		    END
 		WHERE id = $1::uuid AND user_id = $2::uuid
-		RETURNING platform_code, room_url, monitor_enabled, auto_record
+		RETURNING platform_code, room_url, monitor_enabled, auto_record, check_interval_seconds
 	`, id, uid, req.StreamerName, req.MonitorEnabled, req.AutoRecord, req.CheckIntervalSeconds, rulesStr).Scan(
-		&platformCode, &roomURL, &monitorEnabled, &autoRecord,
+		&platformCode, &roomURL, &monitorEnabled, &autoRecord, &checkIntervalSeconds,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -606,7 +622,9 @@ func (s *Server) UpdateLiveRoom(w http.ResponseWriter, r *http.Request) {
 	if req.MonitorEnabled != nil && *req.MonitorEnabled && monitorEnabled {
 		_, urlDisabled := s.isPlatformDisabledForURL(r.Context(), roomURL)
 		if !s.isPlatformDisabledByCode(r.Context(), platformCode) && !urlDisabled {
-			_ = s.Queue.Enqueue(r.Context(), queue.QueueLiveMonitor, map[string]any{
+			// Explicit user action (enabling monitoring): bypass the dedupe
+			// window so the check runs right away.
+			_ = s.Queue.EnqueueForce(r.Context(), queue.QueueLiveMonitor, map[string]any{
 				"live_room_id":  id,
 				"user_id":       uid,
 				"platform_code": platformCode,
@@ -621,7 +639,7 @@ func (s *Server) UpdateLiveRoom(w http.ResponseWriter, r *http.Request) {
 		TaskID:    id,
 		EventType: "room_updated",
 	})
-	response.OK(w, map[string]string{"updated": id})
+	response.OK(w, map[string]any{"updated": id, "check_interval_seconds": checkIntervalSeconds})
 }
 
 func (s *Server) DeleteLiveRoom(w http.ResponseWriter, r *http.Request) {
@@ -782,7 +800,12 @@ func (s *Server) TriggerLiveCheck(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusForbidden, response.CodeForbidden, "platform "+pCode+" is disabled by administrator")
 		return
 	}
-	if err := s.Queue.Enqueue(r.Context(), queue.QueueLiveMonitor, map[string]any{
+	// Manual "check now" is an explicit user action: bypass the dedupe
+	// window. The periodic scheduler re-enqueues every monitored room on
+	// its interval, so its dedupe marker is almost always present — with
+	// the normal Enqueue this request was silently dropped while still
+	// returning success, making the button look dead.
+	if err := s.Queue.EnqueueForce(r.Context(), queue.QueueLiveMonitor, map[string]any{
 		"live_room_id":  id,
 		"user_id":       uid,
 		"platform_code": platformCode,
@@ -910,7 +933,18 @@ func (s *Server) InternalUpdateLiveRoomStatus(w http.ResponseWriter, r *http.Req
 
 	autoSessionID := ""
 	_, urlDisabled := s.isPlatformDisabledForURL(r.Context(), roomURL)
-	if req.LiveStatus == "live" && monitorEnabled && autoRecord && !s.isPlatformDisabledByCode(r.Context(), platformCode) && !urlDisabled {
+	diskOK := true
+	if req.LiveStatus == "live" && monitorEnabled && autoRecord {
+		if diskErr := s.checkDiskWatermark(); diskErr != nil {
+			diskOK = false
+			s.Logger.Warn("auto-recording skipped: disk watermark", "live_room_id", id, "error", diskErr)
+			s.recordSystemLog(r.Context(), "api", "warn", &id, &platformCode, "auto-recording skipped: disk space low", map[string]any{
+				"live_room_id": id,
+				"error":        diskErr.Error(),
+			})
+		}
+	}
+	if diskOK && req.LiveStatus == "live" && monitorEnabled && autoRecord && !s.isPlatformDisabledByCode(r.Context(), platformCode) && !urlDisabled {
 		quotaOK, usedBytes, quotaBytes, qErr := s.checkStorageQuota(r.Context(), userID)
 		if qErr != nil {
 			s.Logger.Warn("failed to verify storage quota before auto-record", "live_room_id", id, "user_id", userID, "error", qErr)
@@ -1070,6 +1104,28 @@ func (s *Server) InternalUpdateLiveRoomStatus(w http.ResponseWriter, r *http.Req
 	})
 }
 
+// normalizeRecordingCompletion enforces that a recording is only
+// reported completed when a non-empty, verified media file was actually
+// registered. Anything else becomes an explicit failure, never a silent
+// zero-byte success.
+func normalizeRecordingCompletion(status string, mediaID *string, size *int64, verified *bool, errMsg *string) (string, *bool, *string) {
+	if status != "completed" {
+		return status, verified, errMsg
+	}
+	hasMedia := mediaID != nil && strings.TrimSpace(*mediaID) != ""
+	hasSize := size != nil && *size > 0
+	isVerified := verified != nil && *verified
+	if hasMedia && hasSize && isVerified {
+		return status, verified, errMsg
+	}
+	f := false
+	if errMsg == nil || strings.TrimSpace(*errMsg) == "" {
+		msg := "recording postprocess produced no verified media file"
+		errMsg = &msg
+	}
+	return "failed", &f, errMsg
+}
+
 // InternalUpdateRecording updates recording session metadata after media-worker postprocessing.
 func (s *Server) InternalUpdateRecording(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -1112,6 +1168,8 @@ func (s *Server) InternalUpdateRecording(w http.ResponseWriter, r *http.Request)
 		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "duration_seconds must be non-negative")
 		return
 	}
+	req.Status, req.IntegrityVerified, req.ErrorMessage = normalizeRecordingCompletion(
+		req.Status, req.FinalMediaFileID, req.FileSizeBytes, req.IntegrityVerified, req.ErrorMessage)
 	// Terminal states are sticky and the webhook fires only on the
 	// transition into one (repeated worker writes neither resurrect
 	// the session nor re-send the webhook).
@@ -1137,6 +1195,9 @@ func (s *Server) InternalUpdateRecording(w http.ResponseWriter, r *http.Request)
 		}
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to update recording session")
 		return
+	}
+	if currentStatus == "completed" || currentStatus == "failed" || currentStatus == "cancelled" || currentStatus == "interrupted" {
+		s.Queue.ClearTaskControl(r.Context(), id)
 	}
 	_ = s.Queue.PublishEvent(r.Context(), queue.TaskEvent{
 		UserID:    userID,
@@ -1316,6 +1377,7 @@ func (s *Server) ListRecordings(w http.ResponseWriter, r *http.Request) {
 			response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to read recordings")
 			return
 		}
+		rec.Stage = s.computeRecordingStage(r.Context(), rec.ID, rec.Status, rec.EndedAt)
 		items = append(items, rec)
 	}
 	if err := rows.Err(); err != nil {
@@ -1498,6 +1560,19 @@ func (s *Server) StartRecording(w http.ResponseWriter, r *http.Request) {
 	response.Created(w, map[string]string{"id": sessionID, "status": "queued"})
 }
 
+func (s *Server) computeRecordingStage(ctx context.Context, id, status string, endedAt *time.Time) string {
+	if status != "running" {
+		return ""
+	}
+	if endedAt != nil {
+		return "finalizing"
+	}
+	if s.Queue != nil && s.Queue.GetTaskControl(ctx, id) == "stop" {
+		return "stopping"
+	}
+	return "recording"
+}
+
 func (s *Server) StopRecording(w http.ResponseWriter, r *http.Request) {
 	uid := middleware.UserIDFromContext(r.Context())
 	id := r.PathValue("id")
@@ -1506,27 +1581,33 @@ func (s *Server) StopRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var currentStatus string
+	var endedAt *time.Time
 	err := s.DB.Pool.QueryRow(r.Context(), `
 		UPDATE recording_sessions
 		SET status = CASE
 		        WHEN status IN ('pending', 'queued', 'retrying') THEN 'cancelled'::task_status
-		        WHEN status = 'running' AND ffmpeg_pid IS NULL AND updated_at < NOW() - INTERVAL '3 minutes' THEN 'cancelled'::task_status
+		        WHEN status = 'running' AND ffmpeg_pid IS NULL AND ended_at IS NULL AND updated_at < NOW() - INTERVAL '3 minutes' THEN 'cancelled'::task_status
 		        ELSE status
 		    END,
 		    ended_at = CASE
 		        WHEN status IN ('pending', 'queued', 'retrying') THEN COALESCE(ended_at, NOW())
-		        WHEN status = 'running' AND ffmpeg_pid IS NULL AND updated_at < NOW() - INTERVAL '3 minutes' THEN COALESCE(ended_at, NOW())
+		        WHEN status = 'running' AND ffmpeg_pid IS NULL AND ended_at IS NULL AND updated_at < NOW() - INTERVAL '3 minutes' THEN COALESCE(ended_at, NOW())
 		        ELSE ended_at
 		    END
 		WHERE id = $1::uuid AND user_id = $2::uuid AND status IN ('pending', 'queued', 'running', 'retrying')
-		RETURNING status::text
-	`, id, uid).Scan(&currentStatus)
+		RETURNING status::text, ended_at
+	`, id, uid).Scan(&currentStatus, &endedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			response.Error(w, http.StatusNotFound, response.CodeNotFound, "active recording session not found")
 			return
 		}
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to stop recording session")
+		return
+	}
+	// Already captured and handed off to media-worker for merging; do not re-create a stale Redis stop key.
+	if currentStatus == "running" && endedAt != nil {
+		response.OK(w, map[string]string{"stopped": id, "stage": "finalizing"})
 		return
 	}
 	if err := s.Queue.SetTaskControl(r.Context(), id, "stop"); err != nil {
@@ -1536,14 +1617,20 @@ func (s *Server) StopRecording(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	eventStatus := currentStatus
+	stage := currentStatus
+	if currentStatus == "running" {
+		eventStatus = "stopping"
+		stage = "stopping"
+	}
 	_ = s.Queue.PublishEvent(r.Context(), queue.TaskEvent{
 		UserID:    uid,
 		TaskType:  "recording",
 		TaskID:    id,
 		EventType: "control",
-		Status:    currentStatus,
+		Status:    eventStatus,
 	})
-	response.OK(w, map[string]string{"stopped": id})
+	response.OK(w, map[string]string{"stopped": id, "stage": stage})
 }
 
 // InternalGetRecordingMeta returns streamer_name and stream_title for media-worker filename/title formatting.
@@ -1577,6 +1664,22 @@ func (s *Server) InternalGetRecordingMeta(w http.ResponseWriter, r *http.Request
 // ClearFinishedRecordings deletes all non-active recording session history rows without touching saved media files on disk.
 func (s *Server) ClearFinishedRecordings(w http.ResponseWriter, r *http.Request) {
 	uid := middleware.UserIDFromContext(r.Context())
+	var orphanTempDirs []string
+	if tRows, qErr := s.DB.Pool.Query(r.Context(), `
+		SELECT COALESCE(temp_dir, '')
+		FROM recording_sessions
+		WHERE user_id = $1::uuid
+		  AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
+		  AND temp_dir IS NOT NULL AND temp_dir <> ''
+	`, uid); qErr == nil {
+		for tRows.Next() {
+			var td string
+			if tRows.Scan(&td) == nil && td != "" {
+				orphanTempDirs = append(orphanTempDirs, td)
+			}
+		}
+		tRows.Close()
+	}
 	tag, err := s.DB.Pool.Exec(r.Context(), `
 		DELETE FROM recording_sessions
 		WHERE user_id = $1::uuid AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
@@ -1584,6 +1687,13 @@ func (s *Server) ClearFinishedRecordings(w http.ResponseWriter, r *http.Request)
 	if err != nil {
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to clear recording history")
 		return
+	}
+	if s.Storage != nil {
+		for _, td := range orphanTempDirs {
+			if delErr := s.Storage.DeleteDir(r.Context(), td); delErr != nil {
+				s.Logger.Warn("failed to clean temp_dir during clear recordings", "path", td, "error", delErr)
+			}
+		}
 	}
 	_ = s.Queue.PublishEvent(r.Context(), queue.TaskEvent{
 		UserID:    uid,
@@ -1605,11 +1715,12 @@ func (s *Server) DeleteRecording(w http.ResponseWriter, r *http.Request) {
 
 	var status string
 	var ffmpegPID *int
+	var tempDir *string
 	err := s.DB.Pool.QueryRow(r.Context(), `
-		SELECT status::text, ffmpeg_pid
+		SELECT status::text, ffmpeg_pid, temp_dir
 		FROM recording_sessions
 		WHERE id = $1::uuid AND user_id = $2::uuid
-	`, id, uid).Scan(&status, &ffmpegPID)
+	`, id, uid).Scan(&status, &ffmpegPID, &tempDir)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			response.Error(w, http.StatusNotFound, response.CodeNotFound, "recording session not found")
@@ -1630,6 +1741,11 @@ func (s *Server) DeleteRecording(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.DB.Pool.Exec(r.Context(), `DELETE FROM recording_sessions WHERE id = $1::uuid AND user_id = $2::uuid`, id, uid); err != nil {
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to delete recording session")
 		return
+	}
+	if s.Storage != nil && tempDir != nil && strings.TrimSpace(*tempDir) != "" {
+		if delErr := s.Storage.DeleteDir(r.Context(), *tempDir); delErr != nil {
+			s.Logger.Warn("failed to clean temp_dir after recording deletion", "session_id", id, "path", *tempDir, "error", delErr)
+		}
 	}
 	_ = s.Queue.PublishEvent(r.Context(), queue.TaskEvent{
 		UserID:    uid,

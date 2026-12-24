@@ -48,7 +48,7 @@ def _env_int(key: str, default: int, minimum: Optional[int] = None) -> int:
 
 
 MEDIA_WORKER_CONCURRENCY = _env_int("MEDIA_WORKER_CONCURRENCY", 2, minimum=1)
-APP_VERSION = os.getenv("APP_VERSION", "0.1.0")
+APP_VERSION = os.getenv("APP_VERSION", "0.2.0")
 WORKER_ID = f"media-worker-{socket.gethostname()}"
 
 _active_lock = threading.Lock()
@@ -208,17 +208,31 @@ def _register_media(payload: Dict[str, Any]) -> str:
     return str(data.get("id") or "") if isinstance(data, dict) else ""
 
 
-def _update_recording(session_id: str, payload: Dict[str, Any]) -> None:
-    try:
-        resp = _http_client.patch(
-            f"{API_INTERNAL_URL}/api/v1/internal/recordings/{session_id}",
-            headers=_headers(),
-            json=payload,
-            timeout=10.0,
-        )
-        resp.raise_for_status()
-    except Exception as exc:
-        logger.warning("failed to update recording session %s: %s", session_id, _redact_text(exc))
+def _update_recording(session_id: str, payload: Dict[str, Any], retries: int = 4) -> bool:
+    for attempt in range(max(1, retries)):
+        try:
+            resp = _http_client.patch(
+                f"{API_INTERNAL_URL}/api/v1/internal/recordings/{session_id}",
+                headers=_headers(),
+                json=payload,
+                timeout=10.0,
+            )
+            if resp.status_code == 404:
+                # Session already deleted or terminal; retrying will not help.
+                return True
+            resp.raise_for_status()
+            return True
+        except Exception as exc:
+            logger.warning(
+                "failed to update recording session %s (attempt %d/%d): %s",
+                session_id,
+                attempt + 1,
+                max(1, retries),
+                _redact_text(exc),
+            )
+            if attempt + 1 < max(1, retries):
+                time.sleep(min(2.0 * (attempt + 1), 6.0))
+    return False
 
 
 def _is_safe_temp_dir(temp_dir: Path) -> bool:
@@ -524,21 +538,31 @@ PLATFORM_LABELS = {
 
 
 def _get_recording_meta(session_id: str) -> Dict[str, str]:
-    try:
-        safe_id = str(uuid.UUID(session_id))
-        resp = _http_client.get(
-            f"{API_INTERNAL_URL}/api/v1/internal/recordings/{safe_id}/meta",
-            headers=_headers(),
-            timeout=5.0,
-        )
-        if resp.status_code == 200:
-            data = (resp.json() or {}).get("data") or {}
-            return {
-                "streamer_name": str(data.get("streamer_name") or "").strip(),
-                "stream_title": str(data.get("stream_title") or "").strip(),
-            }
-    except Exception as exc:
-        logger.warning("failed to fetch recording meta for %s: %s", session_id, _redact_text(exc))
+    safe_id = str(uuid.UUID(session_id))
+    for attempt in range(3):
+        try:
+            resp = _http_client.get(
+                f"{API_INTERNAL_URL}/api/v1/internal/recordings/{safe_id}/meta",
+                headers=_headers(),
+                timeout=5.0,
+            )
+            if resp.status_code == 200:
+                data = (resp.json() or {}).get("data") or {}
+                return {
+                    "streamer_name": str(data.get("streamer_name") or "").strip(),
+                    "stream_title": str(data.get("stream_title") or "").strip(),
+                }
+            if resp.status_code == 404:
+                return {}
+        except Exception as exc:
+            logger.warning(
+                "failed to fetch recording meta for %s (attempt %d/3): %s",
+                session_id,
+                attempt + 1,
+                _redact_text(exc),
+            )
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
     return {}
 
 
@@ -559,6 +583,7 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
         )
         return
 
+    keep_temp = True
     try:
         segments = sorted(p for p in temp_dir.glob("*.ts") if not p.is_symlink() and p.is_file())
         if not segments:
@@ -573,10 +598,45 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
             )
             return
 
+        segments_total = sum(p.stat().st_size for p in segments)
+        if segments_total <= 0:
+            logger.warning("Recording segments are all zero bytes for session %s", session_id)
+            _update_recording(
+                session_id,
+                {
+                    "status": "failed",
+                    "integrity_verified": False,
+                    "error_message": "recording segments are empty (zero bytes); segments kept in temp_dir",
+                },
+            )
+            return
+
         requested_fmt = str(job.get("output_format") or "mp4").strip().lower().lstrip(".")
         out_ext = requested_fmt if requested_fmt in RECORDING_MIME_TYPES else "mp4"
         dest_dir = STORAGE_ROOT / "recordings"
         dest_dir.mkdir(parents=True, exist_ok=True)
+        # Merging writes a second full copy beside the segments; refuse
+        # up front (keeping segments) instead of failing mid-merge.
+        free_bytes = shutil.disk_usage(dest_dir).free
+        needed_bytes = segments_total + 256 * 1024 * 1024
+        if free_bytes < needed_bytes:
+            logger.error(
+                "insufficient disk space to merge recording %s: free=%d needed=%d",
+                session_id, free_bytes, needed_bytes,
+            )
+            _update_recording(
+                session_id,
+                {
+                    "status": "failed",
+                    "integrity_verified": False,
+                    "error_message": (
+                        f"insufficient disk space to merge recording: "
+                        f"free {free_bytes // (1024*1024)} MB, need {needed_bytes // (1024*1024)} MB; "
+                        f"segments kept in temp_dir"
+                    ),
+                },
+            )
+            return
         cst_now = datetime.now(timezone(timedelta(hours=8)))
         ts_file = cst_now.strftime("%Y-%m-%d-%H-%M")
         streamer_name = str(job.get("streamer_name") or "").strip()
@@ -597,7 +657,7 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
 
         def _keepalive_loop() -> None:
             while not stop_keepalive.wait(60.0):
-                _update_recording(session_id, {"status": "running"})
+                _update_recording(session_id, {"status": "running"}, retries=1)
 
         keepalive_thread = threading.Thread(target=_keepalive_loop, daemon=True)
         keepalive_thread.start()
@@ -638,6 +698,7 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
                     (STORAGE_ROOT / cover_rel).unlink(missing_ok=True)
                 if exc.response is not None and exc.response.status_code == 404:
                     logger.info("recording session %s was deleted during postprocess; cleaned up output file", session_id)
+                    keep_temp = False
                     return
                 raise
             except Exception:
@@ -645,6 +706,20 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
                 if cover_rel:
                     (STORAGE_ROOT / cover_rel).unlink(missing_ok=True)
                 raise
+            if not media_file_id or int(check.get("size_bytes") or 0) <= 0:
+                out_path.unlink(missing_ok=True)
+                if cover_rel:
+                    (STORAGE_ROOT / cover_rel).unlink(missing_ok=True)
+                _update_recording(
+                    session_id,
+                    {
+                        "status": "failed",
+                        "integrity_verified": False,
+                        "error_message": "media registration returned no file id or zero size; segments kept in temp_dir",
+                    },
+                )
+                return
+            keep_temp = False
             duration_int = int(check["duration_seconds"]) if check.get("duration_seconds") is not None else None
             final_status = str(job.get("final_status") or "completed").strip()
             if final_status not in ("completed", "interrupted", "cancelled"):
@@ -681,8 +756,12 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
             },
         )
     finally:
-        if _is_safe_temp_dir(temp_dir):
+        # Never delete captured segments on failure: they are the only
+        # copy of the recording and can be re-merged after freeing space.
+        if not keep_temp and _is_safe_temp_dir(temp_dir):
             shutil.rmtree(temp_dir, ignore_errors=True)
+        elif keep_temp:
+            logger.warning("keeping recording segments for session %s in %s", session_id, temp_dir)
 
 
 _inflight_lock = threading.Lock()

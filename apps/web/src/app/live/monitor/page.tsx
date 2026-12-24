@@ -46,11 +46,16 @@ interface ActiveRecording {
   id: string;
   live_room_id: string;
   status: string;
+  stage?: string;
   stream_title?: string;
   duration_seconds: number;
   file_size_bytes: number;
   reconnect_count: number;
   started_at?: string;
+}
+
+function isCapturingRec(rec?: ActiveRecording): boolean {
+  return Boolean(rec && rec.stage !== "finalizing" && rec.stage !== "stopping");
 }
 
 type MonitorFilter = "all" | "recording" | "live" | "offline" | "error";
@@ -105,9 +110,16 @@ export default function LiveMonitorPage() {
       for (const rec of recRes.data || []) {
         if (rec.status === "pending" || rec.status === "running" || rec.status === "queued" || rec.status === "retrying") {
           stillActiveIds.add(rec.id);
-          if (!stoppedSessionIdsRef.current.has(rec.id)) {
-            map[rec.live_room_id] = rec;
+          const stage =
+            rec.stage === "finalizing" || rec.stage === "stopping"
+              ? rec.stage
+              : stoppedSessionIdsRef.current.has(rec.id)
+              ? "stopping"
+              : rec.stage;
+          if (rec.stage === "finalizing") {
+            stoppedSessionIdsRef.current.delete(rec.id);
           }
+          map[rec.live_room_id] = { ...rec, stage };
         }
       }
       for (const sid of Array.from(stoppedSessionIdsRef.current)) {
@@ -225,13 +237,24 @@ export default function LiveMonitorPage() {
     if (stoppingId === sessionId) return;
     setStoppingId(sessionId);
     try {
-      await apiFetch(`/api/v1/recordings/${sessionId}/stop`, { method: "POST" });
-      stoppedSessionIdsRef.current.add(sessionId);
-      setActiveRecMap((prev) => {
-        const next = { ...prev };
-        delete next[room.id];
-        return next;
-      });
+      const stopRes = await apiFetch<{ stopped?: string; stage?: string }>(`/api/v1/recordings/${sessionId}/stop`, { method: "POST" });
+      if (stopRes.data?.stage === "cancelled") {
+        setActiveRecMap((prev) => {
+          const next = { ...prev };
+          delete next[room.id];
+          return next;
+        });
+      } else {
+        const nextStage = stopRes.data?.stage === "finalizing" ? "finalizing" : "stopping";
+        if (nextStage === "stopping") {
+          stoppedSessionIdsRef.current.add(sessionId);
+        }
+        setActiveRecMap((prev) => {
+          const cur = prev[room.id];
+          if (!cur || cur.id !== sessionId) return prev;
+          return { ...prev, [room.id]: { ...cur, stage: nextStage } };
+        });
+      }
       if (room.monitor_enabled || room.auto_record) {
         await apiFetch(`/api/v1/live/rooms/${room.id}`, {
           method: "PATCH",
@@ -263,7 +286,7 @@ export default function LiveMonitorPage() {
     for (const r of rooms) {
       if (r.monitor_enabled) monitored++;
       const rec = activeRecMap[r.id];
-      if (rec) {
+      if (isCapturingRec(rec)) {
         recording++;
         totalRecBytes += rec.file_size_bytes || 0;
       }
@@ -504,11 +527,18 @@ export default function LiveMonitorPage() {
                       avatarProxyPath={r.avatar_url ? `/api/v1/live/rooms/${encodeURIComponent(r.id)}/avatar` : undefined}
                       subtitle={`${platformLabel(r.platform_code)} · ${t(`每 ${r.check_interval_seconds} 秒`, `every ${r.check_interval_seconds}s`)}`}
                       variant="header"
-                      statusDot={activeRec ? "recording" : r.live_status === "live" ? "live" : "none"}
+                      statusDot={isCapturingRec(activeRec) ? "recording" : r.live_status === "live" ? "live" : "none"}
                     />
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
-                    {activeRec && <StatusBadge status="recording" label={t("录制中", "REC")} />}
+                    {activeRec &&
+                      (activeRec.stage === "finalizing" ? (
+                        <StatusBadge status="finalizing" label={t("合并保存中", "Merging")} />
+                      ) : activeRec.stage === "stopping" ? (
+                        <StatusBadge status="stopping" label={t("停止中", "Stopping")} />
+                      ) : (
+                        <StatusBadge status="recording" label={t("录制中", "REC")} />
+                      ))}
                     <StatusBadge status={r.live_status} />
                   </div>
                 </CardHeader>
@@ -536,11 +566,43 @@ export default function LiveMonitorPage() {
                     )}
 
                     {activeRec && (
-                      <div className="rounded-lg border border-status-danger-border bg-status-danger-bg/40 p-3 space-y-2">
+                      <div
+                        className={cn(
+                          "rounded-lg border p-3 space-y-2",
+                          activeRec.stage === "finalizing"
+                            ? "border-status-info-border bg-status-info-bg/40"
+                            : activeRec.stage === "stopping"
+                            ? "border-status-warning-border bg-status-warning-bg/40"
+                            : "border-status-danger-border bg-status-danger-bg/40"
+                        )}
+                      >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-1.5 font-medium text-status-danger">
-                            <span className="h-2 w-2 rounded-full bg-status-danger animate-pulse" aria-hidden="true" />
-                            {t("正在录制", "Recording")}
+                          <span
+                            className={cn(
+                              "inline-flex items-center gap-1.5 font-medium",
+                              activeRec.stage === "finalizing"
+                                ? "text-status-info"
+                                : activeRec.stage === "stopping"
+                                ? "text-status-warning"
+                                : "text-status-danger"
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                "h-2 w-2 rounded-full animate-pulse",
+                                activeRec.stage === "finalizing"
+                                  ? "bg-status-info"
+                                  : activeRec.stage === "stopping"
+                                  ? "bg-status-warning"
+                                  : "bg-status-danger"
+                              )}
+                              aria-hidden="true"
+                            />
+                            {activeRec.stage === "finalizing"
+                              ? t("已停止，正在合并保存 MP4", "Stopped, merging MP4")
+                              : activeRec.stage === "stopping"
+                              ? t("正在停止录制", "Stopping recording")
+                              : t("正在录制", "Recording")}
                           </span>
                           <span className="tabular-nums font-mono font-medium text-fg-primary">
                             {formatDuration(activeRec.duration_seconds)} · {formatBytes(activeRec.file_size_bytes)}
@@ -553,16 +615,22 @@ export default function LiveMonitorPage() {
                             ? ` · ${t(`重连 ${activeRec.reconnect_count} 次`, `${activeRec.reconnect_count} reconnects`)}`
                             : ""}
                         </div>
-                        <Button
-                          variant="danger"
-                          size="sm"
-                          className="w-full"
-                          disabled={stoppingId === activeRec.id}
-                          onClick={() => stopRec(r, activeRec.id)}
-                        >
-                          <Square className="h-3.5 w-3.5" aria-hidden="true" />
-                          {stoppingId === activeRec.id ? t("停止中…", "Stopping…") : t("停止录制", "Stop Recording")}
-                        </Button>
+                        {activeRec.stage === "finalizing" || activeRec.stage === "stopping" ? (
+                          <Button variant="outline" size="sm" className="w-full" disabled>
+                            {activeRec.stage === "finalizing" ? t("合并保存中…", "Merging…") : t("停止中…", "Stopping…")}
+                          </Button>
+                        ) : (
+                          <Button
+                            variant="danger"
+                            size="sm"
+                            className="w-full"
+                            disabled={stoppingId === activeRec.id}
+                            onClick={() => stopRec(r, activeRec.id)}
+                          >
+                            <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                            {stoppingId === activeRec.id ? t("停止中…", "Stopping…") : t("停止录制", "Stop Recording")}
+                          </Button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -608,17 +676,48 @@ export default function LiveMonitorPage() {
                           subtitle={`${platformLabel(r.platform_code)} · ${r.room_title || "—"}`}
                           variant="header"
                           size="sm"
-                          statusDot={activeRec ? "recording" : r.live_status === "live" ? "live" : "none"}
+                          statusDot={isCapturingRec(activeRec) ? "recording" : r.live_status === "live" ? "live" : "none"}
                         />
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
-                        {activeRec && <StatusBadge status="recording" label={t("录制中", "REC")} />}
+                        {activeRec &&
+                          (activeRec.stage === "finalizing" ? (
+                            <StatusBadge status="finalizing" label={t("合并保存中", "Merging")} />
+                          ) : activeRec.stage === "stopping" ? (
+                            <StatusBadge status="stopping" label={t("停止中", "Stopping")} />
+                          ) : (
+                            <StatusBadge status="recording" label={t("录制中", "REC")} />
+                          ))}
                         <StatusBadge status={r.live_status} />
                       </div>
                     </div>
                     {activeRec && (
-                      <div className="flex items-center justify-between rounded-lg border border-status-danger-border bg-status-danger-bg/40 px-3 py-2 text-xs tabular-nums">
-                        <span className="font-medium text-status-danger">{t("录制进度", "Recording")}</span>
+                      <div
+                        className={cn(
+                          "flex items-center justify-between rounded-lg border px-3 py-2 text-xs tabular-nums",
+                          activeRec.stage === "finalizing"
+                            ? "border-status-info-border bg-status-info-bg/40"
+                            : activeRec.stage === "stopping"
+                            ? "border-status-warning-border bg-status-warning-bg/40"
+                            : "border-status-danger-border bg-status-danger-bg/40"
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            "font-medium",
+                            activeRec.stage === "finalizing"
+                              ? "text-status-info"
+                              : activeRec.stage === "stopping"
+                              ? "text-status-warning"
+                              : "text-status-danger"
+                          )}
+                        >
+                          {activeRec.stage === "finalizing"
+                            ? t("合并保存中", "Merging MP4")
+                            : activeRec.stage === "stopping"
+                            ? t("停止中", "Stopping")
+                            : t("录制进度", "Recording")}
+                        </span>
                         <span className="font-mono text-fg-primary">
                           {formatDuration(activeRec.duration_seconds)} · {formatBytes(activeRec.file_size_bytes)}
                         </span>
@@ -634,9 +733,15 @@ export default function LiveMonitorPage() {
                         {checkingId === r.id ? t("检测中…", "Checking…") : t("立即检测", "Check")}
                       </Button>
                       {activeRec ? (
-                        <Button variant="danger" size="sm" disabled={stoppingId === activeRec.id} onClick={() => stopRec(r, activeRec.id)}>
-                          <Square className="h-3.5 w-3.5" aria-hidden="true" /> {t("停止录制", "Stop")}
-                        </Button>
+                        activeRec.stage === "finalizing" || activeRec.stage === "stopping" ? (
+                          <Button variant="outline" size="sm" disabled>
+                            {activeRec.stage === "finalizing" ? t("合并保存中…", "Merging…") : t("停止中…", "Stopping…")}
+                          </Button>
+                        ) : (
+                          <Button variant="danger" size="sm" disabled={stoppingId === activeRec.id} onClick={() => stopRec(r, activeRec.id)}>
+                            <Square className="h-3.5 w-3.5" aria-hidden="true" /> {t("停止录制", "Stop")}
+                          </Button>
+                        )
                       ) : (
                         <Button
                           variant={r.live_status === "live" ? "primary" : "outline"}
@@ -679,7 +784,7 @@ export default function LiveMonitorPage() {
                             subtitle={r.room_title || "—"}
                             variant="header"
                             size="sm"
-                            statusDot={activeRec ? "recording" : r.live_status === "live" ? "live" : "none"}
+                            statusDot={isCapturingRec(activeRec) ? "recording" : r.live_status === "live" ? "live" : "none"}
                           />
                           {r.last_error && <div className="text-[11px] text-status-danger truncate mt-1 pl-9">{r.last_error}</div>}
                         </td>
@@ -689,19 +794,41 @@ export default function LiveMonitorPage() {
                         </td>
                         <td className="py-2.5 px-4">
                           <div className="flex flex-wrap items-center gap-1.5">
-                            {activeRec && <StatusBadge status="recording" label={t("录制中", "REC")} />}
+                            {activeRec &&
+                              (activeRec.stage === "finalizing" ? (
+                                <StatusBadge status="finalizing" label={t("合并保存中", "Merging")} />
+                              ) : activeRec.stage === "stopping" ? (
+                                <StatusBadge status="stopping" label={t("停止中", "Stopping")} />
+                              ) : (
+                                <StatusBadge status="recording" label={t("录制中", "REC")} />
+                              ))}
                             <StatusBadge status={r.live_status} />
                           </div>
                         </td>
                         <td className="py-2.5 px-4 text-xs tabular-nums whitespace-nowrap">
                           {activeRec ? (
                             <div className="space-y-0.5">
-                              <div className="font-mono font-medium text-status-danger">
+                              <div
+                                className={cn(
+                                  "font-mono font-medium",
+                                  activeRec.stage === "finalizing"
+                                    ? "text-status-info"
+                                    : activeRec.stage === "stopping"
+                                    ? "text-status-warning"
+                                    : "text-status-danger"
+                                )}
+                              >
                                 {formatDuration(activeRec.duration_seconds)} · {formatBytes(activeRec.file_size_bytes)}
                               </div>
                               <div className="text-[11px] text-fg-muted">
-                                {formatDateTime(activeRec.started_at)}
-                                {activeRec.reconnect_count > 0 ? ` · ${t(`重连 ${activeRec.reconnect_count}`, `${activeRec.reconnect_count} rec.`)}` : ""}
+                                {activeRec.stage === "finalizing"
+                                  ? t("已停止，正在合并保存 MP4…", "Stopped, merging MP4…")
+                                  : activeRec.stage === "stopping"
+                                  ? t("正在停止录制…", "Stopping recording…")
+                                  : formatDateTime(activeRec.started_at)}
+                                {activeRec.stage !== "finalizing" && activeRec.stage !== "stopping" && activeRec.reconnect_count > 0
+                                  ? ` · ${t(`重连 ${activeRec.reconnect_count}`, `${activeRec.reconnect_count} rec.`)}`
+                                  : ""}
                               </div>
                             </div>
                           ) : (
@@ -718,10 +845,16 @@ export default function LiveMonitorPage() {
                             {checkingId === r.id ? t("检测中", "Checking") : t("检测", "Check")}
                           </Button>
                           {activeRec ? (
-                            <Button variant="danger" size="sm" disabled={stoppingId === activeRec.id} onClick={() => stopRec(r, activeRec.id)}>
-                              <Square className="h-3.5 w-3.5" aria-hidden="true" />
-                              {stoppingId === activeRec.id ? t("停止中", "Stopping") : t("停止", "Stop")}
-                            </Button>
+                            activeRec.stage === "finalizing" || activeRec.stage === "stopping" ? (
+                              <Button variant="outline" size="sm" disabled>
+                                {activeRec.stage === "finalizing" ? t("合并中", "Merging") : t("停止中", "Stopping")}
+                              </Button>
+                            ) : (
+                              <Button variant="danger" size="sm" disabled={stoppingId === activeRec.id} onClick={() => stopRec(r, activeRec.id)}>
+                                <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                                {stoppingId === activeRec.id ? t("停止中", "Stopping") : t("停止", "Stop")}
+                              </Button>
+                            )
                           ) : (
                             <Button
                               variant={r.live_status === "live" ? "primary" : "outline"}

@@ -30,6 +30,8 @@ const STATUS_ZH: Record<string, string> = {
   healthy: "正常",
   live: "直播中",
   recording: "录制中",
+  stopping: "停止中",
+  finalizing: "合并保存中",
   running: "运行中",
   info: "信息",
   queued: "排队中",

@@ -30,7 +30,14 @@ const (
 	ContextRoleKey        ctxKey = "user_role"
 	ContextAuthMethodKey  ctxKey = "auth_method"
 	ContextScopesKey      ctxKey = "api_key_scopes"
+	ContextSaveToKey      ctxKey = "api_key_save_to"
+	ContextSaveDirKey     ctxKey = "api_key_save_dir"
 	TokenTypeStreamTicket        = "stream_ticket"
+
+	// ScopeParse is the least-privilege scope for Apple Shortcuts: the key
+	// may only run the synchronous parse endpoint and download that parse
+	// result. It grants no library, recording, room or settings access.
+	ScopeParse = "parse"
 
 	AuthMethodJWT          = "jwt"
 	AuthMethodAPIKey       = "api_key"
@@ -79,6 +86,52 @@ func CanRead(ctx context.Context) bool {
 		return true
 	}
 	return hasScope(ScopesFromContext(ctx), "read")
+}
+
+// HasParseScope reports whether the API key carries the parse scope.
+func HasParseScope(ctx context.Context) bool {
+	if AuthMethodFromContext(ctx) != AuthMethodAPIKey {
+		return false
+	}
+	return hasExplicitScope(ScopesFromContext(ctx), ScopeParse)
+}
+
+// IsParseOnlyKey reports whether the API key is restricted to the parse
+// allowlist: it holds the parse scope but no read/write/admin scope that
+// would widen it.
+func IsParseOnlyKey(ctx context.Context) bool {
+	if !HasParseScope(ctx) {
+		return false
+	}
+	scopes := ScopesFromContext(ctx)
+	return !hasScope(scopes, "read") && !hasScope(scopes, "write")
+}
+
+// APIKeySaveBindingFromContext returns the save destination bound to the
+// API key at creation time. saveTo is "" when the key follows the owner's
+// global Shortcuts auto-save setting, "none" for phone-only, or one of
+// local/openlist/r2/s3/default. saveDir is the bound OpenList directory or
+// object-storage prefix ("" = the configured default).
+func APIKeySaveBindingFromContext(ctx context.Context) (saveTo, saveDir string) {
+	saveTo, _ = ctx.Value(ContextSaveToKey).(string)
+	saveDir, _ = ctx.Value(ContextSaveDirKey).(string)
+	return saveTo, saveDir
+}
+
+// parseOnlyRouteAllowed is the complete allowlist for parse-only keys:
+// run a synchronous parse, and download a parse task's media (the same
+// file the signed ticket in the parse response already grants).
+func parseOnlyRouteAllowed(method, path string) bool {
+	if method == http.MethodPost && path == "/api/v1/parser/auto" {
+		return true
+	}
+	if method == http.MethodGet || method == http.MethodHead {
+		if strings.HasPrefix(path, "/api/v1/parser/tasks/") && strings.HasSuffix(path, "/media") {
+			rest := strings.TrimSuffix(strings.TrimPrefix(path, "/api/v1/parser/tasks/"), "/media")
+			return rest != "" && !strings.Contains(rest, "/")
+		}
+	}
+	return false
 }
 
 type rateWindow struct {
@@ -487,13 +540,15 @@ func Auth(cfg *config.Config, db *database.DB, defaultAdminID string) func(http.
 				var userID, role string
 				var scopes []string
 				var rateLimit int
+				var saveTo, saveDir string
 				err := db.Pool.QueryRow(r.Context(), `
-					SELECT ak.user_id::text, u.role, ak.scopes, ak.rate_limit_per_min
+					SELECT ak.user_id::text, u.role, ak.scopes, ak.rate_limit_per_min,
+					       COALESCE(ak.save_to, ''), COALESCE(ak.save_dir, '')
 					FROM api_keys ak
 					JOIN users u ON u.id = ak.user_id
 					WHERE ak.key_hash = $1 AND ak.is_active = TRUE AND u.is_active = TRUE
 					  AND (ak.expires_at IS NULL OR ak.expires_at > NOW())
-				`, hash).Scan(&userID, &role, &scopes, &rateLimit)
+				`, hash).Scan(&userID, &role, &scopes, &rateLimit, &saveTo, &saveDir)
 				if err != nil {
 					if errors.Is(err, pgx.ErrNoRows) {
 						response.Error(w, http.StatusUnauthorized, response.CodeUnauthorized, "invalid or expired API key")
@@ -523,13 +578,23 @@ func Auth(cfg *config.Config, db *database.DB, defaultAdminID string) func(http.
 					response.Error(w, http.StatusForbidden, response.CodeForbidden, "API keys cannot manage credentials; sign in with a session token")
 					return
 				}
+				// Parse-only keys (the Shortcuts default) are confined to
+				// the parse allowlist regardless of HTTP method: no media
+				// library, recordings, rooms, settings or uploads.
+				parseOnly := hasExplicitScope(scopes, ScopeParse) && !hasScope(scopes, "read") && !hasScope(scopes, "write")
+				if parseOnly && !parseOnlyRouteAllowed(r.Method, r.URL.Path) {
+					response.Error(w, http.StatusForbidden, response.CodeForbidden, "API key is parse-only; it can only call POST /api/v1/parser/auto and download the result")
+					return
+				}
 				isReadMethod := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
 				// Minting a stream ticket grants media read access, so it
 				// requires read scope even though it is a POST.
 				if r.URL.Path == "/api/v1/auth/stream-token" {
 					isReadMethod = true
 				}
-				if isReadMethod {
+				if parseOnly {
+					// Allowlisted above; neither read nor write scope applies.
+				} else if isReadMethod {
 					if !hasScope(scopes, "read") {
 						response.Error(w, http.StatusForbidden, response.CodeForbidden, "API key missing read scope")
 						return
@@ -548,6 +613,8 @@ func Auth(cfg *config.Config, db *database.DB, defaultAdminID string) func(http.
 				ctx = context.WithValue(ctx, ContextRoleKey, effectiveRole)
 				ctx = context.WithValue(ctx, ContextAuthMethodKey, AuthMethodAPIKey)
 				ctx = context.WithValue(ctx, ContextScopesKey, scopes)
+				ctx = context.WithValue(ctx, ContextSaveToKey, saveTo)
+				ctx = context.WithValue(ctx, ContextSaveDirKey, saveDir)
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}

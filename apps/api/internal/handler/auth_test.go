@@ -121,3 +121,42 @@ func TestBuildGlobalSettingsUpdateAdminDefaultsAndClamps(t *testing.T) {
 		t.Error("empty s3_secret_key written to prefs, want omitted")
 	}
 }
+
+func TestNormalizeAPIKeySaveBinding(t *testing.T) {
+	cases := []struct {
+		saveTo, saveDir string
+		wantTo, wantDir string
+		wantErr         bool
+	}{
+		{"", "", "", "", false},
+		{"", "/ignored", "", "", false},
+		{"none", "/ignored", "none", "", false},
+		{"local", "/ignored", "local", "", false},
+		{"openlist", "/115/视频", "openlist", "/115/视频", false},
+		{"openlist", "", "openlist", "", false},
+		{"openlist", "relative", "", "", true},
+		{"openlist", "/a/../b", "", "", true},
+		{"r2", "media/2026", "r2", "media/2026", false},
+		{"s3", "/media/", "s3", "media", false},
+		{"r2", "../escape", "", "", true},
+		{"default", "/115", "default", "/115", false},
+		{"default", "prefix", "default", "prefix", false},
+		{"bogus", "", "", "", true},
+	}
+	for _, c := range cases {
+		gotTo, gotDir, err := normalizeAPIKeySaveBinding(c.saveTo, c.saveDir)
+		if c.wantErr {
+			if err == nil {
+				t.Errorf("normalizeAPIKeySaveBinding(%q, %q): want error, got %q/%q", c.saveTo, c.saveDir, gotTo, gotDir)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("normalizeAPIKeySaveBinding(%q, %q): unexpected error %v", c.saveTo, c.saveDir, err)
+			continue
+		}
+		if gotTo != c.wantTo || gotDir != c.wantDir {
+			t.Errorf("normalizeAPIKeySaveBinding(%q, %q) = %q/%q, want %q/%q", c.saveTo, c.saveDir, gotTo, gotDir, c.wantTo, c.wantDir)
+		}
+	}
+}

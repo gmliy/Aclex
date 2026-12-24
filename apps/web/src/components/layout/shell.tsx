@@ -440,7 +440,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               Aclex
             </span>
             <span className="text-[11px] text-fg-muted leading-none mt-0.5 tabular-nums">
-              v0.1.0
+              v0.2.0
             </span>
           </div>
         </Link>

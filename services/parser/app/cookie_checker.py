@@ -182,11 +182,23 @@ def _check_kuaishou_live(client: httpx.Client, cookies: Optional[Dict[str, str]]
     ``ownerInfo`` is treated as proof of login, and the account label falls back to the
     ``userId`` cookie.
     """
-    r = get_with_validated_redirects(
-        client,
-        "https://live.kuaishou.com/",
-        headers={"Referer": "https://live.kuaishou.com/"},
-    )
+    last_exc: Optional[Exception] = None
+    r = None
+    for _attempt in range(2):
+        try:
+            r = get_with_validated_redirects(
+                client,
+                "https://live.kuaishou.com/",
+                headers={"Referer": "https://live.kuaishou.com/"},
+                timeout=httpx.Timeout(8.0, connect=4.0),
+            )
+            break
+        except (httpx.TimeoutException, httpx.ConnectError) as exc:
+            last_exc = exc
+    if r is None:
+        raise last_exc  # type: ignore[misc]
+    if r.status_code >= 500 or r.status_code == 429:
+        raise RuntimeError(f"live.kuaishou.com returned HTTP {r.status_code}")
     m = INITIAL_STATE_RE.search(r.text)
     if m:
         raw = re.sub(r":\s*undefined\b", ":null", m.group(1))
@@ -575,8 +587,8 @@ def _validate_platform_cookie_inner(norm, entries, cookies):
                 except Exception as exc:
                     www_err = exc
 
-                if www_err is not None and live_err is not None:
-                    raise www_err
+                if live_err is not None or www_err is not None:
+                    raise live_err or www_err
                 return {
                     "valid": False,
                     "cookie_status": "expired",

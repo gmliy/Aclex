@@ -72,6 +72,20 @@ func dedupeKey(queueName, taskID string) string {
 	return "aclex:queue:dedupe:" + queueName + ":" + taskID
 }
 
+// EnqueueForce pushes a job, bypassing the dedupe window entirely.
+// Explicit user-triggered actions (manual "check now", adding a room,
+// enabling monitoring) must run even when the periodic scheduler
+// enqueued the same task moments ago — otherwise the scheduler's dedupe
+// marker absorbs the manual request while the API still reports success,
+// so the user sees "queued" but nothing ever happens.
+func (c *Client) EnqueueForce(ctx context.Context, queueName string, payload any) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return c.RDB.LPush(ctx, queueName, data).Err()
+}
+
 // payloadTaskID extracts the task identity used for enqueue dedupe.
 func payloadTaskID(payload any) string {
 	m, ok := payload.(map[string]any)

@@ -12,7 +12,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import httpx
 import redis
@@ -35,6 +35,8 @@ from schemas.models import (
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [parser] %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("aclex.parser")
 
 registry = PlatformRegistry()
@@ -70,18 +72,19 @@ def _validate_uuid(raw_id: Any, field_name: str) -> str:
     return val
 
 
-@contextmanager
-def _cookie_file_for_user(
+# Defensive cap on how many cookie accounts get materialized per request;
+# the API already bounds the stored pool at 8.
+_MAX_COOKIE_POOL = 8
+
+
+def _fetch_user_credentials(
     user_id: Optional[str],
     platform_code: Optional[str] = None,
     url: Optional[str] = None,
-) -> Iterator[Optional[str]]:
-    """Fetch decrypted user platform cookie from API and materialize a temporary 0600 file."""
+) -> List[Tuple[str, str]]:
+    """Fetch decrypted platform cookies from the API as [(label, payload), ...], newest first."""
     if not user_id:
-        yield None
-        return
-
-    tmp_path: Optional[str] = None
+        return []
     try:
         params: Dict[str, str] = {"user_id": user_id}
         if platform_code and platform_code != "generic":
@@ -95,34 +98,67 @@ def _cookie_file_for_user(
             params=params,
             timeout=5.0,
         )
-        if resp.status_code == 200:
-            data = (resp.json() or {}).get("data") or {}
+        if resp.status_code != 200:
+            return []
+        data = (resp.json() or {}).get("data") or {}
+        out: List[Tuple[str, str]] = []
+        creds = data.get("credentials")
+        if isinstance(creds, list):
+            for item in creds:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("credential_type") or "cookie").lower() != "cookie":
+                    continue
+                payload = item.get("payload")
+                if isinstance(payload, str) and payload.strip():
+                    out.append((str(item.get("label") or "default"), payload))
+        if not out:
+            # Older API responses only carry the single top-level payload field.
             cred_type = str(data.get("credential_type") or "cookie").lower()
             payload = data.get("payload")
-            if cred_type == "cookie" and payload and isinstance(payload, str) and payload.strip():
-                fd, candidate_path = tempfile.mkstemp(prefix="aclex_cookie_", suffix=".txt")
-                f = None
-                try:
-                    os.chmod(candidate_path, 0o600)
-                    f = os.fdopen(fd, "w", encoding="utf-8")
-                    fd = -1
-                    with f:
-                        f.write(convert_cookie_payload_to_netscape(payload, platform_code, url))
-                    tmp_path = candidate_path
-                except Exception:
-                    if fd >= 0:
-                        try:
-                            os.close(fd)
-                        except OSError:
-                            pass
-                    try:
-                        os.unlink(candidate_path)
-                    except OSError:
-                        pass
-                    raise
+            if cred_type == "cookie" and isinstance(payload, str) and payload.strip():
+                out.append(("default", payload))
+        return out[:_MAX_COOKIE_POOL]
     except Exception as exc:
         logger.debug("credential lookup skipped/failed: %s", redact_text(str(exc)))
+        return []
 
+
+def _materialize_cookie_file(payload: str, platform_code: Optional[str], url: Optional[str]) -> str:
+    """Write a cookie payload to a 0600 temp file and return its path."""
+    fd, candidate_path = tempfile.mkstemp(prefix="aclex_cookie_", suffix=".txt")
+    f = None
+    try:
+        os.chmod(candidate_path, 0o600)
+        f = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1
+        with f:
+            f.write(convert_cookie_payload_to_netscape(payload, platform_code, url))
+        return candidate_path
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(candidate_path)
+        except OSError:
+            pass
+        raise
+
+
+@contextmanager
+def _cookie_file_for_user(
+    user_id: Optional[str],
+    platform_code: Optional[str] = None,
+    url: Optional[str] = None,
+) -> Iterator[Optional[str]]:
+    """Materialize the user's newest platform cookie as a temporary 0600 file."""
+    creds = _fetch_user_credentials(user_id, platform_code=platform_code, url=url)
+    tmp_path: Optional[str] = None
+    if creds:
+        tmp_path = _materialize_cookie_file(creds[0][1], platform_code, url)
     try:
         yield tmp_path
     finally:
@@ -131,6 +167,48 @@ def _cookie_file_for_user(
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+@contextmanager
+def _labeled_cookie_files_for_user(
+    user_id: Optional[str],
+    platform_code: Optional[str] = None,
+    url: Optional[str] = None,
+) -> Iterator[List[Tuple[str, str]]]:
+    """Materialize every stored platform cookie as [(label, path), ...] temp 0600 files."""
+    creds = _fetch_user_credentials(user_id, platform_code=platform_code, url=url)
+    labeled_paths: List[Tuple[str, str]] = []
+    try:
+        for label, payload in creds:
+            try:
+                labeled_paths.append((label, _materialize_cookie_file(payload, platform_code, url)))
+            except Exception as exc:
+                logger.warning("failed to materialize cookie '%s': %s", label, redact_text(str(exc)))
+        yield labeled_paths
+    finally:
+        for _label, path in labeled_paths:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
+@contextmanager
+def _cookie_files_for_user(
+    user_id: Optional[str],
+    platform_code: Optional[str] = None,
+    url: Optional[str] = None,
+) -> Iterator[List[str]]:
+    """Materialize every stored platform cookie (the rotation pool) as temp 0600 files."""
+    with _labeled_cookie_files_for_user(user_id, platform_code=platform_code, url=url) as labeled:
+        yield [path for _label, path in labeled]
+
+
+def _check_live_with_cookies(adapter: Any, room_url: str, cookie_files: List[str], **kwargs: Any) -> LiveStreamInfo:
+    """Invoke adapter.check_live, handing pool-aware adapters the full cookie list."""
+    if cookie_files and getattr(adapter, "cookie_pool", False):
+        return adapter.check_live(room_url, cookie_files=cookie_files, **kwargs)
+    return adapter.check_live(room_url, cookie_file=cookie_files[0] if cookie_files else None, **kwargs)
 
 
 _dynamic_limit = config.worker_concurrency
@@ -180,31 +258,45 @@ def _send_heartbeat() -> None:
 
 
 def _update_parse_task(task_id: str, payload: Dict[str, Any]) -> None:
-    try:
-        safe_task_id = _validate_uuid(task_id, "task_id")
-        resp = _http_client.patch(
-            f"{config.api_internal_url}/api/v1/internal/parse-tasks/{safe_task_id}",
-            headers=_internal_headers(),
-            json=payload,
-            timeout=10.0,
-        )
-        resp.raise_for_status()
-    except Exception as exc:
-        logger.warning("failed to callback parse task %s: %s", task_id, redact_text(str(exc)))
+    safe_task_id = _validate_uuid(task_id, "task_id")
+    for attempt in range(3):
+        try:
+            resp = _http_client.patch(
+                f"{config.api_internal_url}/api/v1/internal/parse-tasks/{safe_task_id}",
+                headers=_internal_headers(),
+                json=payload,
+                timeout=10.0,
+            )
+            if resp.status_code == 404:
+                return
+            resp.raise_for_status()
+            return
+        except Exception as exc:
+            if attempt == 2:
+                logger.warning("failed to callback parse task %s: %s", task_id, redact_text(str(exc)))
+                return
+            time.sleep(1.0 * (attempt + 1))
 
 
 def _update_live_room_status(room_id: str, payload: Dict[str, Any]) -> None:
-    try:
-        safe_room_id = _validate_uuid(room_id, "room_id")
-        resp = _http_client.patch(
-            f"{config.api_internal_url}/api/v1/internal/live-rooms/{safe_room_id}/status",
-            headers=_internal_headers(),
-            json=payload,
-            timeout=10.0,
-        )
-        resp.raise_for_status()
-    except Exception as exc:
-        logger.warning("failed to callback live room status %s: %s", room_id, redact_text(str(exc)))
+    safe_room_id = _validate_uuid(room_id, "room_id")
+    for attempt in range(3):
+        try:
+            resp = _http_client.patch(
+                f"{config.api_internal_url}/api/v1/internal/live-rooms/{safe_room_id}/status",
+                headers=_internal_headers(),
+                json=payload,
+                timeout=10.0,
+            )
+            if resp.status_code == 404:
+                return
+            resp.raise_for_status()
+            return
+        except Exception as exc:
+            if attempt == 2:
+                logger.warning("failed to callback live room status %s: %s", room_id, redact_text(str(exc)))
+                return
+            time.sleep(1.0 * (attempt + 1))
 
 
 def _handle_job(queue_name: str, job: Dict[str, Any]) -> None:
@@ -280,8 +372,10 @@ def _handle_job(queue_name: str, job: Dict[str, Any]) -> None:
             logger.info("Checking live room %s (%s)", room_id, platform_code)
             try:
                 adapter = registry.resolve(room_url, media_kind="live", platform_hint=platform_code)
-                with _cookie_file_for_user(user_id, platform_code=adapter.code, url=room_url) as cookie_file:
-                    info = _sanitize_live_info(adapter.check_live(room_url, cookie_file=cookie_file, need_stream=False))
+                with _cookie_files_for_user(user_id, platform_code=adapter.code, url=room_url) as cookie_files:
+                    info = _sanitize_live_info(
+                        _check_live_with_cookies(adapter, room_url, cookie_files, need_stream=False)
+                    )
                 live_status = "live" if info.is_live else ("check_failed" if info.error else "offline")
                 _update_live_room_status(
                     room_id,
@@ -580,9 +674,9 @@ def internal_live_stream(req: LiveStreamRequest, x_internal_token: str | None = 
     with _http_sem:
         try:
             adapter = registry.resolve(req.room_url, media_kind="live", platform_hint=req.platform_code)
-            with _cookie_file_for_user(req.user_id, platform_code=adapter.code, url=req.room_url) as cookie_file:
+            with _cookie_files_for_user(req.user_id, platform_code=adapter.code, url=req.room_url) as cookie_files:
                 info = _sanitize_live_info(
-                    adapter.check_live(req.room_url, quality=req.quality, cookie_file=cookie_file)
+                    _check_live_with_cookies(adapter, req.room_url, cookie_files, quality=req.quality)
                 )
                 if info.error:
                     info.error = redact_text(info.error)
@@ -661,5 +755,10 @@ def internal_platform_health(
     x_internal_token: str | None = Header(default=None),
 ):
     _verify_internal(x_internal_token)
-    with _cookie_file_for_user(user_id, platform_code=code) as cookie_file:
-        return registry.health_by_code(code, cookie_file=cookie_file)
+    with _labeled_cookie_files_for_user(user_id, platform_code=code) as labeled_files:
+        primary_file = labeled_files[0][1] if labeled_files else None
+        return registry.health_by_code(
+            code,
+            cookie_file=primary_file,
+            labeled_cookie_files=labeled_files if len(labeled_files) > 1 else None,
+        )

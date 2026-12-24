@@ -24,6 +24,19 @@ import { translateCapability, useLocale } from "@/components/ui/locale-provider"
 import { useToast } from "@/components/ui/toast-provider";
 import { useViewMode, ViewModeToggle } from "@/components/ui/view-mode-toggle";
 
+// Must stay in sync with maxPlatformCredentials in apps/api/internal/handler/platforms.go.
+const MAX_COOKIE_POOL = 8;
+
+interface PlatformCredential {
+  label: string;
+  credential_type: string;
+  is_active: boolean;
+  expires_at?: string;
+  last_verified_at?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
 interface Platform {
   id: string;
   code: string;
@@ -60,6 +73,9 @@ export default function PlatformsPage() {
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
   const [savingCookie, setSavingCookie] = useState(false);
   const [busyCode, setBusyCode] = useState<string | null>(null);
+  const [cookieCredentials, setCookieCredentials] = useState<PlatformCredential[]>([]);
+  const [cookieLabel, setCookieLabel] = useState("default");
+  const [deletingLabel, setDeletingLabel] = useState<string | null>(null);
   const [batchChecking, setBatchChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -77,7 +93,8 @@ export default function PlatformsPage() {
     try {
       const res = await apiFetch<Platform[]>("/api/v1/platforms", { signal: controller.signal });
       if (controller.signal.aborted) return;
-      setPlatforms(res.data || []);
+      // generic 是兜底解析器，不是真实平台，不在平台管理展示（后端兜底行为不变）
+      setPlatforms((res.data || []).filter((p) => p.code !== "generic"));
     } catch (e) {
       if (e instanceof Error && e.name === "AbortError") return;
       if (!silent) {
@@ -195,18 +212,32 @@ export default function PlatformsPage() {
     }
   };
 
-  const openCookieEditor = (p: Platform) => {
+  const fetchCookieCredentials = async (code: string) => {
+    try {
+      const res = await apiFetch<PlatformCredential[]>(`/api/v1/platforms/${code}/credentials`);
+      setCookieCredentials(res.data || []);
+    } catch {
+      setCookieCredentials([]);
+    }
+  };
+
+  const openCookieEditor = async (p: Platform) => {
     setCookieText("");
+    setCookieLabel("default");
     setUploadedFileName(null);
     setEditingCode(p.code);
     setEditingName(p.name);
+    await fetchCookieCredentials(p.code);
   };
 
   const closeCookieEditor = () => {
-    if (savingCookie) return;
+    if (savingCookie || deletingLabel) return;
     setEditingCode(null);
     setCookieText("");
+    setCookieLabel("default");
     setUploadedFileName(null);
+    setCookieCredentials([]);
+    setDeletingLabel(null);
   };
 
   const handleCookieFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -238,18 +269,38 @@ export default function PlatformsPage() {
     try {
       await apiFetch(`/api/v1/platforms/${editingCode}/credentials`, {
         method: "POST",
-        body: JSON.stringify({ label: "default", credential_type: "cookie", payload: cookieText.trim() }),
+        body: JSON.stringify({
+          label: cookieLabel.trim() || "default",
+          credential_type: "cookie",
+          payload: cookieText.trim(),
+        }),
       });
       setCookieText("");
-      const savedName = editingName || editingCode;
-      setEditingCode(null);
+      setCookieLabel("default");
       setUploadedFileName(null);
-      toast.success(t(`${savedName} 的加密 Cookie 已保存。`, `Encrypted cookie saved for ${savedName}.`));
+      await fetchCookieCredentials(editingCode);
       await load(true);
+      toast.success(t("加密 Cookie 已保存。", "Encrypted cookie saved."));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("保存失败", "Could not save"));
     } finally {
       setSavingCookie(false);
+    }
+  };
+
+  const deleteCookie = async (label: string) => {
+    if (!editingCode || deletingLabel) return;
+    if (!window.confirm(t(`确定删除 Cookie「${label}」？`, `Delete cookie "${label}"?`))) return;
+    setDeletingLabel(label);
+    try {
+      await apiFetch(`/api/v1/platforms/${editingCode}/credentials/${label}`, { method: "DELETE" });
+      await fetchCookieCredentials(editingCode);
+      await load(true);
+      toast.success(t("已删除 Cookie。", "Cookie deleted."));
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t("删除失败", "Could not delete cookie"));
+    } finally {
+      setDeletingLabel(null);
     }
   };
 
@@ -634,6 +685,24 @@ export default function PlatformsPage() {
                 </div>
               </div>
 
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <label className="text-xs font-medium text-fg-secondary shrink-0">
+                    {t("凭据名称", "Credential label")}
+                  </label>
+                  <Input
+                    value={cookieLabel}
+                    onChange={(e) => setCookieLabel(e.target.value)}
+                    placeholder="default"
+                    className="flex-1 min-w-0"
+                    disabled={savingCookie}
+                  />
+                </div>
+                <p className="text-xs text-fg-muted">
+                  {t("同名将覆盖；建议为每个账号起不同名，如 大号、小号1", "Reused labels overwrite; use distinct names per account.")}
+                </p>
+              </div>
+
               <Textarea
                 rows={5}
                 aria-label={t(`${editingCode} Cookie 内容`, `Cookie payload for ${editingCode}`)}
@@ -650,6 +719,40 @@ export default function PlatformsPage() {
                   {savingCookie ? t("保存中…", "Saving…") : t("加密保存", "Save Encrypted")}
                 </Button>
               </div>
+
+              {cookieCredentials.length > 0 && (
+                <div className="mt-4 space-y-1 pt-3 border-t border-border-subtle">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="text-xs font-semibold text-fg-secondary uppercase tracking-wider">
+                      {t("已保存的 Cookie 账号", "Saved cookie accounts")}
+                    </span>
+                    {cookieCredentials.length >= MAX_COOKIE_POOL && (
+                      <span className="text-xs text-fg-muted">{t("已达上限", "Limit reached")}</span>
+                    )}
+                  </div>
+                  {cookieCredentials.map((c) => (
+                    <div
+                      key={c.label}
+                      className="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-border-subtle bg-bg-secondary text-xs"
+                    >
+                      <span className="flex-1 truncate font-mono">{c.label}</span>
+                      <span className="text-[10px] text-fg-muted">{c.credential_type}</span>
+                      <span className="text-[10px]">
+                        {c.is_active ? t("启用", "Active") : t("禁用", "Inactive")}
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => deleteCookie(c.label)}
+                        disabled={deletingLabel === c.label || savingCookie}
+                      >
+                        {deletingLabel === c.label ? t("删除中…", "Deleting…") : t("删除", "Delete")}
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </form>
           </div>
         </div>

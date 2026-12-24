@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Aclex REST API
-  version: 0.1.0
+  version: 0.2.0
   description: Unified media parsing, streaming proxy, remote storage sync, and livestream recording platform API.
 servers:
   - url: http://localhost:8080/api/v1

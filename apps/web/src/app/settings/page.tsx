@@ -120,6 +120,9 @@ interface APIKeyItem {
   id: string;
   name: string;
   key_prefix: string;
+  scopes?: string[];
+  save_to?: string;
+  save_dir?: string;
   rate_limit_per_min: number;
   created_at: string;
 }
@@ -210,6 +213,10 @@ export default function SettingsPage() {
   const [maxRecMinInput, setMaxRecMinInput] = useState("0");
   const [keys, setKeys] = useState<APIKeyItem[]>([]);
   const [newKeyName, setNewKeyName] = useState("");
+  const [newKeyType, setNewKeyType] = useState<"parse" | "read_write" | "read">("parse");
+  const [newKeySaveTo, setNewKeySaveTo] = useState("");
+  const [newKeySaveDir, setNewKeySaveDir] = useState("");
+  const [newKeyRateLimit, setNewKeyRateLimit] = useState(0);
   const [createdKey, setCreatedKey] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
@@ -533,12 +540,21 @@ export default function SettingsPage() {
     setCreatingKey(true);
     setCopied(false);
     try {
+      const scopes =
+        newKeyType === "parse" ? ["parse"] : newKeyType === "read" ? ["read"] : ["read", "write"];
       const res = await apiFetch<{ api_key: string }>("/api/v1/auth/api-keys", {
         method: "POST",
-        body: JSON.stringify({ name: newKeyName.trim() }),
+        body: JSON.stringify({
+          name: newKeyName.trim(),
+          scopes,
+          save_to: newKeySaveTo,
+          save_dir: ["openlist", "r2", "s3", "default"].includes(newKeySaveTo) ? newKeySaveDir.trim() : "",
+          rate_limit_per_min: newKeyRateLimit,
+        }),
       });
       setCreatedKey(res.data.api_key);
       setNewKeyName("");
+      setNewKeySaveDir("");
       toast.success(t("API 密钥已创建，请立即复制保存。", "API key created. Copy it now."));
       await load();
     } catch (err) {
@@ -1971,17 +1987,81 @@ export default function SettingsPage() {
                 </p>
               </CardHeader>
               <CardContent className="space-y-5">
-                <form onSubmit={createKey} className="flex flex-col sm:flex-row gap-2.5">
-                  <Input
-                    aria-label={t("新 API Key 名称", "New API key label")}
-                    placeholder={t("给密钥起个名字（如：iPhone 快捷指令）", "Name this key (e.g. iPhone Shortcuts)")}
-                    value={newKeyName}
-                    onChange={(e) => setNewKeyName(e.target.value)}
-                  />
-                  <Button type="submit" className="w-full sm:w-auto shrink-0" disabled={creatingKey || !newKeyName.trim()}>
-                    <KeyRound className="h-4 w-4" aria-hidden="true" />
-                    {creatingKey ? t("创建中…", "Creating…") : t("创建密钥", "Create Key")}
-                  </Button>
+                <form onSubmit={createKey} className="space-y-2.5">
+                  <div className="flex flex-col sm:flex-row gap-2.5">
+                    <Input
+                      aria-label={t("新 API Key 名称", "New API key label")}
+                      placeholder={t("给密钥起个名字（如：iPhone 快捷指令）", "Name this key (e.g. iPhone Shortcuts)")}
+                      value={newKeyName}
+                      onChange={(e) => setNewKeyName(e.target.value)}
+                    />
+                    <Button type="submit" className="w-full sm:w-auto shrink-0" disabled={creatingKey || !newKeyName.trim()}>
+                      <KeyRound className="h-4 w-4" aria-hidden="true" />
+                      {creatingKey ? t("创建中…", "Creating…") : t("创建密钥", "Create Key")}
+                    </Button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    <label className="space-y-1">
+                      <span className="text-xs text-fg-muted">{t("密钥类型", "Key type")}</span>
+                      <Select
+                        className="w-full"
+                        value={newKeyType}
+                        onChange={(e) => setNewKeyType(e.target.value as "parse" | "read_write" | "read")}
+                      >
+                        <option value="parse">{t("仅解析（快捷指令，推荐）", "Parse only (Shortcuts, recommended)")}</option>
+                        <option value="read_write">{t("读写（tgbox 等程序）", "Read + write (tgbox etc.)")}</option>
+                        <option value="read">{t("只读", "Read only")}</option>
+                      </Select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs text-fg-muted">{t("解析后保存到", "Save parsed media to")}</span>
+                      <Select
+                        className="w-full"
+                        value={newKeySaveTo}
+                        onChange={(e) => setNewKeySaveTo(e.target.value)}
+                      >
+                        <option value="">{t("跟随下方自动保存位置", "Follow auto-save setting below")}</option>
+                        <option value="none">{t("仅传回手机（不存服务器）", "Phone only (no server save)")}</option>
+                        <option value="local">{t("服务器本地媒体库", "Server local library")}</option>
+                        <option value="openlist">{t("OpenList 网盘", "OpenList drive")}</option>
+                        <option value="r2">Cloudflare R2</option>
+                        <option value="s3">{t("S3 对象存储", "S3 object storage")}</option>
+                        <option value="default">{t("跟随系统默认存储", "Follow system default storage")}</option>
+                      </Select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-xs text-fg-muted">{t("每分钟最多请求", "Max requests per minute")}</span>
+                      <Select
+                        className="w-full"
+                        value={newKeyRateLimit}
+                        onChange={(e) => setNewKeyRateLimit(Number(e.target.value))}
+                      >
+                        <option value={0}>{t("不限（多人共用选这个）", "Unlimited (for shared keys)")}</option>
+                        <option value={60}>60/min</option>
+                        <option value={120}>120/min</option>
+                        <option value={300}>300/min</option>
+                        <option value={600}>600/min</option>
+                      </Select>
+                    </label>
+                  </div>
+                  {["openlist", "r2", "s3", "default"].includes(newKeySaveTo) && (
+                    <Input
+                      aria-label={t("保存目录", "Save directory")}
+                      placeholder={
+                        newKeySaveTo === "openlist"
+                          ? t("保存目录（如 /115/视频，留空用默认目录）", "Directory (e.g. /115/videos, empty = default)")
+                          : t("保存目录/前缀（留空用默认）", "Directory/prefix (empty = default)")
+                      }
+                      value={newKeySaveDir}
+                      onChange={(e) => setNewKeySaveDir(e.target.value)}
+                    />
+                  )}
+                  <p className="text-xs text-fg-muted leading-relaxed">
+                    {t(
+                      "仅解析密钥只能解析和下载这次结果，看不到媒体库、删不了东西，适合填进苹果快捷指令。保存位置在创建时绑定，之后改不了，要换位置就吊销重建。",
+                      "A parse-only key can only parse and download that result — no library access, no deletes — ideal for Apple Shortcuts. The save destination is bound at creation; revoke and recreate to change it."
+                    )}
+                  </p>
                 </form>
 
                 {createdKey && (
@@ -2024,7 +2104,31 @@ export default function SettingsPage() {
                           <div className="text-xs text-fg-muted mt-1">
                             {t("创建于 ", "Created ")}
                             {formatDateTime(k.created_at)}
-                            {k.rate_limit_per_min > 0 ? ` · ${k.rate_limit_per_min}/min` : ""}
+                            {k.rate_limit_per_min > 0 ? ` · ${k.rate_limit_per_min}/min` : ` · ${t("不限次", "unlimited")}`}
+                            {" · "}
+                            {(k.scopes || []).includes("parse") &&
+                            !(k.scopes || []).includes("read") &&
+                            !(k.scopes || []).includes("write")
+                              ? t("仅解析", "Parse only")
+                              : (k.scopes || []).includes("write")
+                                ? t("读写", "Read + write")
+                                : t("只读", "Read only")}
+                            {" · "}
+                            {t("保存到：", "Saves to: ")}
+                            {!k.save_to
+                              ? t("跟随自动保存位置", "auto-save setting")
+                              : k.save_to === "none"
+                                ? t("仅手机", "phone only")
+                                : k.save_to === "local"
+                                  ? t("服务器本地", "server local")
+                                  : k.save_to === "openlist"
+                                    ? "OpenList"
+                                    : k.save_to === "r2"
+                                      ? "R2"
+                                      : k.save_to === "s3"
+                                        ? "S3"
+                                        : t("系统默认存储", "system default")}
+                            {k.save_dir ? ` ${k.save_dir}` : ""}
                           </div>
                         </div>
                         <Button

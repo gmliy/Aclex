@@ -12,7 +12,7 @@ from typing import Dict, Iterable, Optional, Tuple
 from urllib.parse import urljoin
 
 from app.config import config
-from app.security import validate_external_url
+from app.security import deadline_remaining, validate_external_url
 
 MAX_PAGE_BYTES = 4_000_000
 MAX_REDIRECTS = 5
@@ -54,6 +54,10 @@ def impersonate_request(
 ) -> ImpersonateResponse:
     from curl_cffi import requests as curl_requests
 
+    initial_rem = deadline_remaining()
+    if initial_rem is not None and initial_rem <= 0:
+        raise TimeoutError("native adapter deadline exceeded")
+
     safe_initial_url = validate_external_url(url, allow_private=config.allow_private_urls)
 
     # Cloudflare intermittently answers 403/406/429 or resets connections even
@@ -64,6 +68,10 @@ def impersonate_request(
     last_exc: Optional[Exception] = None
     response = None
     for attempt in range(3):
+        rem = deadline_remaining()
+        if rem is not None and rem <= 0:
+            raise TimeoutError("native adapter deadline exceeded")
+        eff_timeout = min(float(timeout), max(1.0, rem)) if rem is not None else float(timeout)
         try:
             with curl_requests.Session(impersonate="chrome") as session:
                 if cookie_entries is not None:
@@ -92,12 +100,16 @@ def impersonate_request(
                 cur_url = safe_initial_url
                 cur_data = data
                 for _hop in range(MAX_REDIRECTS + 1):
+                    hop_rem = deadline_remaining()
+                    if hop_rem is not None and hop_rem <= 0:
+                        raise TimeoutError("native adapter deadline exceeded")
+                    hop_timeout = min(eff_timeout, max(1.0, hop_rem)) if hop_rem is not None else eff_timeout
                     response = session.request(
                         cur_method,
                         cur_url,
                         data=cur_data,
                         headers=headers or {},
-                        timeout=timeout,
+                        timeout=hop_timeout,
                         allow_redirects=False,
                     )
                     if response.status_code not in (301, 302, 303, 307, 308):
@@ -116,11 +128,22 @@ def impersonate_request(
                         cur_data = None
             if response is not None and (response.status_code not in retry_statuses or attempt == 2):
                 break
+        except TimeoutError:
+            raise
         except Exception as exc:
             last_exc = exc
             if attempt == 2:
                 raise
-        time.sleep(1.5 * (attempt + 1))
+        sleep_sec = 1.5 * (attempt + 1)
+        rem_after = deadline_remaining()
+        if rem_after is not None:
+            if rem_after <= 0.2:
+                if last_exc is not None:
+                    raise last_exc
+                break
+            sleep_sec = min(sleep_sec, rem_after - 0.1)
+        if sleep_sec > 0:
+            time.sleep(sleep_sec)
 
     if response is None:
         if last_exc is not None:

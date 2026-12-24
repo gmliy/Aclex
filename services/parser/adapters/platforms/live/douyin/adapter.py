@@ -11,6 +11,7 @@ import httpx
 from adapters.base import BasePlatformAdapter
 from app.config import config
 from app.cookie_checker import PLATFORM_COOKIE_DOMAINS, build_cookie_jar, parse_cookie_file_with_domains
+from app.impersonate import impersonate_request
 from app.security import (
     deadline_remaining,
     deadline_scope,
@@ -287,7 +288,8 @@ class DouyinLiveAdapter(BasePlatformAdapter):
                     except (httpx.TimeoutException, httpx.ConnectError):
                         pass
 
-                # Retry once on transient TLS handshake / read timeout (common on overseas routes).
+                # Retry once on transient TLS handshake / read timeout (common on overseas routes),
+                # falling back to curl_cffi Chrome TLS if Python OpenSSL stalls on handshake.
                 r_live = None
                 last_exc: Optional[Exception] = None
                 for attempt in range(2):
@@ -298,7 +300,23 @@ class DouyinLiveAdapter(BasePlatformAdapter):
                         last_exc = exc
                         rem = deadline_remaining()
                         if attempt == 1 or (rem is not None and rem < 4.0):
-                            raise
+                            break
+                if r_live is None:
+                    rem = deadline_remaining()
+                    if rem is None or rem >= 4.0:
+                        try:
+                            cookie_entries = parse_cookie_file_with_domains(cookie_file) if cookie_file else None
+                            r_live = impersonate_request(
+                                "GET",
+                                f"https://live.douyin.com/{web_rid}",
+                                headers={"Referer": "https://live.douyin.com/"},
+                                cookie_entries=cookie_entries or None,
+                                default_cookie_domain=".douyin.com",
+                                timeout=12.0,
+                                retry_statuses=(429, 502, 503, 504),
+                            )
+                        except Exception as imp_exc:
+                            last_exc = imp_exc
                 if r_live is None:
                     assert last_exc is not None
                     raise last_exc

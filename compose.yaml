@@ -44,6 +44,7 @@ services:
       - ./migrations/000002_seed_platforms.up.sql:/docker-entrypoint-initdb.d/000002_seed_platforms.up.sql:ro
       - ./migrations/000003_align_platforms.up.sql:/docker-entrypoint-initdb.d/000003_align_platforms.up.sql:ro
       - ./migrations/000007_new_platforms_and_avatars.up.sql:/docker-entrypoint-initdb.d/000007_new_platforms_and_avatars.up.sql:ro
+      - ./migrations/000008_api_key_save_binding.up.sql:/docker-entrypoint-initdb.d/000008_api_key_save_binding.up.sql:ro
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     networks:
@@ -170,7 +171,7 @@ services:
     cap_drop: ["ALL"]
     environment:
       APP_ENV: ${APP_ENV:-production}
-      APP_VERSION: ${APP_VERSION:-0.1.0}
+      APP_VERSION: ${APP_VERSION:-0.2.0}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       API_HOST: "0.0.0.0"
       API_PORT: "8080"
@@ -219,6 +220,7 @@ services:
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,api,parser,postgres,redis,scheduler,recorder,media-worker,web,docker-socket-proxy,openlist,host.docker.internal}
     volumes:
       - ./storage:/data/storage
+      - ${RECORDINGS_DIR:-./storage/recordings}:/data/storage/recordings
     # Lets the api reach an OpenList listening on the host. Default
     # openlist_url is http://openlist:5244 (OpenList container joined to
     # the aclex network: docker network connect aclex_default openlist).
@@ -262,7 +264,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     environment:
-      APP_VERSION: ${APP_VERSION:-0.1.0}
+      APP_VERSION: ${APP_VERSION:-0.2.0}
       PARSER_HOST: "0.0.0.0"
       PARSER_PORT: "8090"
       EMBED_MEDIA_WORKER: ${EMBED_MEDIA_WORKER:-true}
@@ -294,6 +296,7 @@ services:
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,api,parser,postgres,redis,recorder,web,docker-socket-proxy,openlist,host.docker.internal}
     volumes:
       - ./storage:/data/storage
+      - ${RECORDINGS_DIR:-./storage/recordings}:/data/storage/recordings
     networks:
       - default
     depends_on:
@@ -322,7 +325,7 @@ services:
     cap_drop: ["ALL"]
     environment:
       APP_ENV: ${APP_ENV:-production}
-      APP_VERSION: ${APP_VERSION:-0.1.0}
+      APP_VERSION: ${APP_VERSION:-0.2.0}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       DATABASE_URL: postgres://${POSTGRES_USER:-aclex}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-aclex}?sslmode=disable
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
@@ -343,6 +346,7 @@ services:
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,api,parser,postgres,redis,recorder,web,docker-socket-proxy,openlist,host.docker.internal}
     volumes:
       - ./storage:/data/storage
+      - ${RECORDINGS_DIR:-./storage/recordings}:/data/storage/recordings
     networks:
       - default
     depends_on:

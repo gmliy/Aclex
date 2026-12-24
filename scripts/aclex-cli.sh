@@ -69,7 +69,7 @@ Aclex 管理命令 (aclex)
   aclex openlist [name]     检查并将 OpenList 容器接入 aclex_default 网络（默认 openlist）
   aclex clean               安全清理悬空 Docker 镜像以释放磁盘空间（不影响数据卷）
   aclex cert                检查并手动触发 SSL 证书续期
-  aclex apikey [name]       通过本机 API 快速创建一个新的 API Key（用于苹果快捷指令等）
+  aclex apikey [name] [save_to] [save_dir]  创建仅解析 API Key（苹果快捷指令用；save_to: none/local/openlist/r2/s3/default，留空跟随后台自动保存位置）
   aclex install             重新运行交互式安装/配置向导（修改域名、证书或配置）
   aclex health              执行健康检查脚本
   aclex help                显示此帮助信息
@@ -127,7 +127,7 @@ except Exception:
 
   echo -e "${BOLD}${CYAN}Aclex 版本信息${NC}"
   echo -e "  运行中 API 版本 : ${GREEN}${live_ver}${NC}"
-  echo -e "  配置 APP_VERSION: ${APP_VERSION:-0.1.0}"
+  echo -e "  配置 APP_VERSION: ${APP_VERSION:-0.2.0}"
   echo -e "  镜像标签 TAG    : ${ACLEX_TAG:-latest}"
   echo -e "  Git 分支 / 提交 : ${git_branch} (${git_commit})"
   echo -e "  安装目录        : ${ACLEX_DIR}"
@@ -322,6 +322,8 @@ cmd_doctor() {
 cmd_apikey() {
   load_env
   local key_name="${1:-iOS-Shortcuts-$(date +%Y%m%d)}"
+  local save_to="${2:-}"
+  local save_dir="${3:-}"
   local api_port="${API_PORT:-8080}"
   local api_base="http://127.0.0.1:${api_port}"
 
@@ -352,7 +354,7 @@ except Exception:
   key_resp="$(curl -fsS -X POST "${api_base}/api/v1/auth/api-keys" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer ${token}" \
-    -d "$(python3 -c 'import json,sys; print(json.dumps({"name":sys.argv[1],"scopes":["read","write"],"rate_limit_per_min":120}))' "$key_name")" 2>/dev/null || true)"
+    -d "$(python3 -c 'import json,sys; print(json.dumps({"name":sys.argv[1],"scopes":["parse"],"save_to":sys.argv[2],"save_dir":sys.argv[3],"rate_limit_per_min":0}))' "$key_name" "$save_to" "$save_dir")" 2>/dev/null || true)"
 
   raw_key="$(python3 -c 'import json,sys
 try:
@@ -368,6 +370,8 @@ except Exception:
 
   echo -e "${GREEN}[OK] 已成功创建 API Key（仅显示一次，请立即保存）：${NC}"
   echo -e "名称    : ${BOLD}${key_name}${NC}"
+  echo -e "类型    : 仅解析（快捷指令）"
+  echo -e "保存位置: ${save_to:-跟随后台自动保存位置}${save_dir:+ ${save_dir}}"
   echo -e "API Key : ${BOLD}${CYAN}${raw_key}${NC}"
 }
 

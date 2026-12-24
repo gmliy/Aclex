@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from adapters.base import BasePlatformAdapter
 from adapters.platforms.image.generic import GenericImageAdapter
@@ -122,7 +122,12 @@ class PlatformRegistry:
                     return adapter
         return fallback
 
-    def health_by_code(self, code: str, cookie_file: Optional[str] = None) -> Dict[str, object]:
+    def health_by_code(
+        self,
+        code: str,
+        cookie_file: Optional[str] = None,
+        labeled_cookie_files: Optional[List[Tuple[str, str]]] = None,
+    ) -> Dict[str, object]:
         all_adapters = (
             self.video_adapters
             + [self.generic_video]
@@ -137,6 +142,50 @@ class PlatformRegistry:
         engine_healthy = all(m["healthy"] for m in matched)
         if not engine_healthy:
             return {"code": code, "healthy": False, "error": "底层解析引擎不可用", "adapters": matched}
+        if labeled_cookie_files and len(labeled_cookie_files) > 1:
+            valid_accounts: List[str] = []
+            invalid_labels: List[str] = []
+            first_error: Optional[str] = None
+            for label, cf in labeled_cookie_files:
+                res = validate_platform_cookie(norm_code, cf)
+                if res.get("valid"):
+                    acc = str(res.get("account") or label).strip()
+                    valid_accounts.append(f"{label}({acc})" if acc and acc != label else label)
+                else:
+                    invalid_labels.append(label)
+                    if not first_error and res.get("error"):
+                        first_error = str(res["error"])
+            total = len(labeled_cookie_files)
+            valid_count = len(valid_accounts)
+            if valid_count > 0:
+                account_summary = "、".join(valid_accounts[:4])
+                if len(valid_accounts) > 4:
+                    account_summary += f" 等 {valid_count} 个账号"
+                if invalid_labels:
+                    msg = (
+                        f"Cookie 池共 {total} 个，其中 {valid_count} 个有效（{account_summary}），"
+                        f"{len(invalid_labels)} 个已失效（{'、'.join(invalid_labels)}），请及时更新失效账号"
+                    )
+                else:
+                    msg = f"Cookie 池全部 {total} 个账号均有效（{account_summary}），支持轮询防限流"
+                return {
+                    "code": code,
+                    "healthy": True,
+                    "cookie_status": "valid" if not invalid_labels else "partial",
+                    "account": account_summary,
+                    "message": msg,
+                    "error": None,
+                    "adapters": matched,
+                }
+            return {
+                "code": code,
+                "healthy": False,
+                "cookie_status": "expired",
+                "account": None,
+                "message": None,
+                "error": first_error or f"Cookie 池全部 {total} 个账号均已失效（{'、'.join(invalid_labels)}），请重新导入 Cookie",
+                "adapters": matched,
+            }
         cookie_res = validate_platform_cookie(norm_code, cookie_file)
         return {
             "code": code,

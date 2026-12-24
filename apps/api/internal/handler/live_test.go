@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"context"
 	"net/url"
 	"testing"
+	"time"
 )
 
 func TestNormalizeLiveRoomInputBilibiliUID(t *testing.T) {
@@ -61,6 +63,72 @@ func TestExtractLiveRoomID(t *testing.T) {
 		}
 		if got := extractLiveRoomID(c.platform, u); got != c.want {
 			t.Errorf("extractLiveRoomID(%q, %q) = %q, want %q", c.platform, c.rawURL, got, c.want)
+		}
+	}
+}
+
+func TestNormalizeRecordingCompletion(t *testing.T) {
+	mediaID := "11111111-1111-1111-1111-111111111111"
+	size := int64(1024)
+	zero := int64(0)
+	yes := true
+	no := false
+
+	status, verified, _ := normalizeRecordingCompletion("completed", &mediaID, &size, &yes, nil)
+	if status != "completed" || verified == nil || !*verified {
+		t.Fatalf("valid completion rejected: %s %v", status, verified)
+	}
+	for name, tc := range map[string]struct {
+		mediaID  *string
+		size     *int64
+		verified *bool
+	}{
+		"no media":   {nil, &size, &yes},
+		"zero size":  {&mediaID, &zero, &yes},
+		"unverified": {&mediaID, &size, &no},
+		"all empty":  {nil, nil, nil},
+	} {
+		status, verified, errMsg := normalizeRecordingCompletion("completed", tc.mediaID, tc.size, tc.verified, nil)
+		if status != "failed" || verified == nil || *verified || errMsg == nil || *errMsg == "" {
+			t.Fatalf("%s: got status=%s verified=%v err=%v, want failed/false/message", name, status, verified, errMsg)
+		}
+	}
+	status, _, _ = normalizeRecordingCompletion("running", nil, nil, nil, nil)
+	if status != "running" {
+		t.Fatalf("running status changed to %s", status)
+	}
+}
+
+func TestComputeRecordingStage(t *testing.T) {
+	srv := &Server{}
+	now := time.Now()
+	if got := srv.computeRecordingStage(context.Background(), "s1", "queued", nil); got != "" {
+		t.Fatalf("queued stage = %q, want empty", got)
+	}
+	if got := srv.computeRecordingStage(context.Background(), "s1", "completed", &now); got != "" {
+		t.Fatalf("completed stage = %q, want empty", got)
+	}
+	if got := srv.computeRecordingStage(context.Background(), "s1", "running", nil); got != "recording" {
+		t.Fatalf("running without ended_at stage = %q, want recording", got)
+	}
+	if got := srv.computeRecordingStage(context.Background(), "s1", "running", &now); got != "finalizing" {
+		t.Fatalf("running with ended_at stage = %q, want finalizing", got)
+	}
+}
+
+func TestClampCheckIntervalSeconds(t *testing.T) {
+	cases := []struct{ in, want int }{
+		{-10, 15},
+		{0, 15},
+		{14, 15},
+		{15, 15},
+		{120, 120},
+		{86400, 86400},
+		{100000, 86400},
+	}
+	for _, c := range cases {
+		if got := clampCheckIntervalSeconds(c.in); got != c.want {
+			t.Errorf("clampCheckIntervalSeconds(%d) = %d, want %d", c.in, got, c.want)
 		}
 	}
 }

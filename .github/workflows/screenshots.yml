@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "GHCR image tag to capture (latest or v0.1.0)"
+        description: "GHCR image tag to capture (latest or v0.2.0)"
         required: false
         type: string
         default: "latest"
@@ -45,7 +45,7 @@ jobs:
           set -euo pipefail
           {
             echo "APP_ENV=production"
-            echo "APP_VERSION=0.1.0"
+            echo "APP_VERSION=0.2.0"
             echo "JWT_SECRET=$(openssl rand -hex 32)"
             echo "CREDENTIAL_ENCRYPTION_KEY=$(openssl rand -hex 32)"
             echo "INTERNAL_SERVICE_TOKEN=$(openssl rand -hex 24)"

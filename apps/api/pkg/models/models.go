@@ -26,6 +26,8 @@ type APIKey struct {
 	Name            string     `json:"name"`
 	KeyPrefix       string     `json:"key_prefix"`
 	Scopes          []string   `json:"scopes"`
+	SaveTo          string     `json:"save_to"`
+	SaveDir         string     `json:"save_dir"`
 	RateLimitPerMin int        `json:"rate_limit_per_min"`
 	IsActive        bool       `json:"is_active"`
 	LastUsedAt      *time.Time `json:"last_used_at,omitempty"`
@@ -68,7 +70,6 @@ type ParseTask struct {
 	UpdatedAt     time.Time       `json:"updated_at"`
 }
 
-
 type LiveRoom struct {
 	ID                   string          `json:"id"`
 	PlatformCode         string          `json:"platform_code"`
@@ -101,6 +102,7 @@ type RecordingSession struct {
 	AvatarURL         *string    `json:"avatar_url,omitempty"`
 	TriggerMode       string     `json:"trigger_mode"`
 	Status            string     `json:"status"`
+	Stage             string     `json:"stage,omitempty"`
 	StreamTitle       *string    `json:"stream_title,omitempty"`
 	StreamQuality     string     `json:"stream_quality"`
 	OutputFormat      string     `json:"output_format"`

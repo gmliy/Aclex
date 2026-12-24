@@ -90,3 +90,59 @@ func TestIsTrustedProxyRequest(t *testing.T) {
 		t.Error("nil config must not trust proxies")
 	}
 }
+
+func TestParseOnlyKeyScope(t *testing.T) {
+	mk := func(scopes ...string) context.Context {
+		ctx := context.WithValue(context.Background(), ContextAuthMethodKey, AuthMethodAPIKey)
+		return context.WithValue(ctx, ContextScopesKey, scopes)
+	}
+	parseOnly := mk(ScopeParse)
+	if !HasParseScope(parseOnly) || !IsParseOnlyKey(parseOnly) {
+		t.Fatal("parse scope alone should be a parse-only key")
+	}
+	if CanRead(parseOnly) {
+		t.Fatal("parse-only key must not count as read")
+	}
+	if IsParseOnlyKey(mk(ScopeParse, "read")) {
+		t.Fatal("parse+read is not parse-only")
+	}
+	if IsParseOnlyKey(mk("read", "write")) || HasParseScope(mk("read", "write")) {
+		t.Fatal("read/write key must not gain parse scope")
+	}
+	if IsParseOnlyKey(mk("admin")) {
+		t.Fatal("admin key is not parse-only")
+	}
+
+	allowed := []struct{ method, path string }{
+		{http.MethodPost, "/api/v1/parser/auto"},
+		{http.MethodGet, "/api/v1/parser/tasks/abc-123/media"},
+		{http.MethodHead, "/api/v1/parser/tasks/abc-123/media"},
+	}
+	for _, c := range allowed {
+		if !parseOnlyRouteAllowed(c.method, c.path) {
+			t.Errorf("parse-only should allow %s %s", c.method, c.path)
+		}
+	}
+	denied := []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/media"},
+		{http.MethodDelete, "/api/v1/media/abc"},
+		{http.MethodPost, "/api/v1/media/abc/upload-openlist"},
+		{http.MethodGet, "/api/v1/recordings"},
+		{http.MethodDelete, "/api/v1/live/rooms/abc"},
+		{http.MethodGet, "/api/v1/auth/settings"},
+		{http.MethodPut, "/api/v1/auth/settings"},
+		{http.MethodPost, "/api/v1/auth/stream-token"},
+		{http.MethodPost, "/api/v1/parser/video"},
+		{http.MethodGet, "/api/v1/parser/tasks"},
+		{http.MethodGet, "/api/v1/parser/tasks/abc"},
+		{http.MethodDelete, "/api/v1/parser/tasks/abc/media"},
+		{http.MethodGet, "/api/v1/parser/tasks//media"},
+		{http.MethodGet, "/api/v1/parser/tasks/a/b/media"},
+		{http.MethodGet, "/api/v1/media/abc/stream"},
+	}
+	for _, c := range denied {
+		if parseOnlyRouteAllowed(c.method, c.path) {
+			t.Errorf("parse-only must deny %s %s", c.method, c.path)
+		}
+	}
+}

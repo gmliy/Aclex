@@ -286,7 +286,9 @@ def test_media_worker_recording_finalize_reports_errors(tmp_path: Path, monkeypa
         assert reported[1][1]["status"] == "failed"
         assert reported[1][1]["integrity_verified"] is False
         assert "postprocess failed" in reported[1][1]["error_message"]
-        assert not bad_dir.exists()
+        # Merge failure must keep the captured segments for re-merge.
+        assert bad_dir.exists()
+        assert (bad_dir / "part_00_0000.ts").exists()
 
         # Unsafe temp_dir outside STORAGE_ROOT/tmp -> rejected before globbing
         outside_dir = tmp_path / "outside"
@@ -1096,73 +1098,144 @@ def test_kuaishou_live_adapter_cookie_scoping_and_rate_limit_fallback(tmp_path, 
             self.status_code = status_code
             self.url = "https://live.kuaishou.com/u/YY199191"
 
-    mode = {"fail_anon_captcha": True, "offline_code_22": False}
+    LIVE_STATE = (
+        '<script>window.__INITIAL_STATE__={"liveroom":{"playList":['
+        '{"isLiving":true,"author":{"name":"测试主播"},'
+        '"liveStream":{"caption":"开播啦","playUrls":{"h264":{"adaptationSet":'
+        '{"representation":[{"bitrate":2000,"name":"超清","url":"https://pull.example.com/live.flv"}]}}}}}]}};</script>'
+    )
+
+    def _rate_limit_state(err_title: str = "请求过快，请稍后重试", err_code: int = 2) -> str:
+        return (
+            '<script>window.__INITIAL_STATE__={"liveroom":{"playList":['
+            f'{{"isLiving":false,"errorType":{{"type":{err_code},"title":"{err_title}"}}}}'
+            ']}};</script>'
+        )
 
     def _fake_impersonate(method, url, **kwargs):
         ck = dict(kwargs.get("cookies") or {})
         calls.append(ck)
-        if mode["offline_code_22"]:
-            return _FakeImpResp(
-                '<script>window.__INITIAL_STATE__={"liveroom":{"playList":[{"isLiving":false,"errorType":{"type":22,"title":"错误代码22","content":"浏览其他内容"}}]}};</script>'
-            )
-        if ck.get("kuaishou.live.bfb1s") == "live_tok" or (not ck and mode["fail_anon_captcha"]):
-            return _FakeImpResp(
-                '<script>window.__INITIAL_STATE__={"liveroom":{"playList":[{"isLiving":false,"errorType":{"type":400002,"title":"请完成滑块验证"}}]}};</script>'
-            )
-        return _FakeImpResp(
-            '<script>window.__INITIAL_STATE__={"liveroom":{"playList":[{"isLiving":true,"author":{"name":"测试主播"},"liveStream":{"caption":"开播啦","playUrls":{"h264":{"adaptationSet":{"representation":[{"bitrate":2000,"name":"超清","url":"https://pull.example.com/live.flv"}]}}}}}]}};</script>'
-        )
+        # Cookie A is rate-limited ("请求过快"); cookie B works fine.
+        if ck.get("kuaishou.live.bfb1s") == "cookie_a":
+            return _FakeImpResp(_rate_limit_state())
+        return _FakeImpResp(LIVE_STATE)
 
     monkeypatch.setattr(ks_mod, "impersonate_request", _fake_impersonate)
     monkeypatch.setattr(ks_mod, "validate_external_url", lambda u, allow_private=False: u)
     monkeypatch.setattr(ks_mod, "_KS_MIN_INTERVAL_SECONDS", 0.0)
     ks_mod._KS_STATE_CACHE.clear()
     ks_mod._KS_PRINCIPAL_CACHE.clear()
-    ks_mod._KS_RATE_LIMIT_UNTIL = 0.0
-    ks_mod._KS_RATE_LIMIT_ERROR = None
-    ks_mod._KS_RATE_LIMIT_COOKIE_SIG = None
+    ks_mod._KS_COOLDOWN_BY_COOKIE.clear()
+    ks_mod._KS_COOKIE_CAPTCHA_UNTIL.clear()
+    ks_mod._KS_ANON_BLOCKED_UNTIL = 0.0
+    ks_mod._KS_RR_CURSOR = 0
 
     adapter = ks_mod.KuaishouLiveAdapter(YtDlpEngine(), GalleryDlEngine())
-    # 3. Slider captcha on both anonymous and authenticated cookie must surface captcha message
-    #    and enter cooldown for subsequent calls with the same cookie.
-    info_cap = adapter.check_live("https://live.kuaishou.com/u/YY199191", cookie_file=str(live_cookie))
-    assert info_cap.is_live is False
-    assert info_cap.error is not None and "滑块验证" in info_cap.error
-    assert len(calls) == 2
-    assert calls[1].get("did") == "web_live_did"
 
-    # Repeated check with the same cookie during cooldown should make 0 extra HTTP requests
-    info_cap2 = adapter.check_live("https://live.kuaishou.com/u/YY199191", cookie_file=str(live_cookie))
-    assert info_cap2.is_live is False
-    assert info_cap2.error == info_cap.error
-    assert len(calls) == 2
-
-    # 4. Updating the cookie clears cooldown immediately and fetches live stream
-    mode["fail_anon_captcha"] = False
-    live_cookie_v2 = tmp_path / "ks_live_v2.txt"
-    live_cookie_v2.write_text(
-        ".live.kuaishou.com\tTRUE\t/\tFALSE\t0\tdid\tweb_live_did_v2\n"
-        "live.kuaishou.com\tFALSE\t/\tFALSE\t0\tkuaishou.live.bfb1s\tlive_tok_v2\n"
+    cookie_a = tmp_path / "ks_cookie_a.txt"
+    cookie_a.write_text(
+        ".live.kuaishou.com\tFALSE\t/\tFALSE\t0\tdid\tdid_a\n"
+        "live.kuaishou.com\tFALSE\t/\tFALSE\t0\tkuaishou.live.bfb1s\tcookie_a\n"
     )
-    info = adapter.check_live("https://live.kuaishou.com/u/YY199191", cookie_file=str(live_cookie_v2))
+    cookie_b = tmp_path / "ks_cookie_b.txt"
+    cookie_b.write_text(
+        ".live.kuaishou.com\tFALSE\t/\tFALSE\t0\tdid\tdid_b\n"
+        "live.kuaishou.com\tFALSE\t/\tFALSE\t0\tkuaishou.live.bfb1s\tcookie_b\n"
+    )
+
+    # 3. Cookie pool rotation: cookie_a is rate-limited ("请求过快"), the adapter
+    #    automatically falls through to cookie_b which succeeds. The rate-limited
+    #    cookie is benched per-account instead of poisoning the whole pool.
+    info = adapter.check_live(
+        "https://live.kuaishou.com/u/YY199191",
+        cookie_files=[str(cookie_a), str(cookie_b)],
+    )
     assert info.is_live is True
     assert info.streamer_name == "测试主播"
     assert info.stream_url == "https://pull.example.com/live.flv"
     assert info.error is None
-    assert len(calls) == 3
+    assert len(calls) == 2
+    assert calls[0].get("kuaishou.live.bfb1s") == "cookie_a"
+    assert calls[1].get("kuaishou.live.bfb1s") == "cookie_b"
 
-    # Second immediate call (e.g., recorder fetching stream right after monitor) should hit cache with 0 extra HTTP calls
-    info2 = adapter.check_live("https://live.kuaishou.com/u/YY199191", cookie_file=str(live_cookie_v2))
+    # 4. Repeated check within the TTL hits the per-cookie cache: 0 extra HTTP calls.
+    info2 = adapter.check_live(
+        "https://live.kuaishou.com/u/YY199191",
+        cookie_files=[str(cookie_a), str(cookie_b)],
+    )
     assert info2.is_live is True
     assert info2.stream_url == "https://pull.example.com/live.flv"
-    assert len(calls) == 3
+    assert len(calls) == 2
 
-    # 5. errorType.type == 22 ("错误代码22") means streamer is offline, NOT WAF rate-limit
+    # 5. After step 3, cookie_a must be benched per-account (verified via the
+    #    cooldown dict), and a fresh check with only cookie_a must not burn an
+    #    HTTP request on it — the anonymous session falls back instead.
+    assert len(ks_mod._KS_COOLDOWN_BY_COOKIE) >= 1, "cookie_a should be benched after rate limit"
     ks_mod._KS_STATE_CACHE.clear()
-    mode["offline_code_22"] = True
-    info_off = adapter.check_live("https://live.kuaishou.com/u/OfflineRoom1", cookie_file=str(live_cookie_v2))
+    calls_before = len(calls)
+    info_a = adapter.check_live("https://live.kuaishou.com/u/YY199191", cookie_file=str(cookie_a))
+    assert info_a.is_live is True  # fell through to anonymous session
+    assert len(calls) == calls_before + 1  # exactly one new HTTP request (anon)
+    assert calls[-1] == {}  # the new request was the anonymous session, not cookie_a
+
+    # 6. All cookies rate-limited -> cooldown hint instead of burning requests.
+    def _all_rate_limited(method, url, **kwargs):
+        calls.append(dict(kwargs.get("cookies") or {}))
+        return _FakeImpResp(_rate_limit_state())
+
+    calls.clear()
+    monkeypatch.setattr(ks_mod, "impersonate_request", _all_rate_limited)
+    ks_mod._KS_STATE_CACHE.clear()
+    ks_mod._KS_COOLDOWN_BY_COOKIE.clear()
+    ks_mod._KS_ANON_BLOCKED_UNTIL = 0.0
+    info_all = adapter.check_live(
+        "https://live.kuaishou.com/u/YY199191",
+        cookie_files=[str(cookie_a), str(cookie_b)],
+    )
+    assert info_all.is_live is False
+    assert "冷却" in info_all.error or "请求过快" in info_all.error
+    assert len(calls) == 3  # cookie_a, cookie_b, anon each tried once, then benched
+
+    # 7. errorType.type == 22 ("错误代码22") with a populated author block means
+    #    streamer is offline, NOT WAF rate-limit and NOT a missing page.
+    ks_mod._KS_STATE_CACHE.clear()
+    monkeypatch.setattr(ks_mod, "impersonate_request", _fake_impersonate)
+    offline_state = (
+        '<script>window.__INITIAL_STATE__={"liveroom":{"playList":['
+        '{"isLiving":false,"author":{"name":"离线主播","id":"OfflineRoom1"},'
+        '"errorType":{"type":22,"title":"错误代码22","content":"浏览其他内容"}}'
+        ']}};</script>'
+    )
+
+    def _offline(method, url, **kwargs):
+        calls.append(dict(kwargs.get("cookies") or {}))
+        return _FakeImpResp(offline_state)
+
+    monkeypatch.setattr(ks_mod, "impersonate_request", _offline)
+    ks_mod._KS_COOLDOWN_BY_COOKIE.clear()
+    info_off = adapter.check_live("https://live.kuaishou.com/u/OfflineRoom1", cookie_file=str(cookie_b))
     assert info_off.is_live is False
     assert info_off.error is None
+    assert info_off.streamer_name == "离线主播"
+
+    # 8. errorType.type == 22 with an EMPTY author block means the /u/<id> page
+    #    does not exist (wrong numeric UID / deleted account): surface an
+    #    explicit error instead of a silent, permanent "offline".
+    ks_mod._KS_STATE_CACHE.clear()
+    missing_state = (
+        '<script>window.__INITIAL_STATE__={"liveroom":{"playList":['
+        '{"isLiving":false,"author":{},"errorType":{"type":22,"title":"错误代码22"}}'
+        ']}};</script>'
+    )
+
+    def _missing(method, url, **kwargs):
+        calls.append(dict(kwargs.get("cookies") or {}))
+        return _FakeImpResp(missing_state)
+
+    monkeypatch.setattr(ks_mod, "impersonate_request", _missing)
+    info_missing = adapter.check_live("https://live.kuaishou.com/u/455810139", cookie_file=str(cookie_b))
+    assert info_missing.is_live is False
+    assert info_missing.error is not None and "直播间不存在" in info_missing.error
 
 
 def test_kuaishou_video_adapter_native_video_and_atlas(monkeypatch):
@@ -2129,7 +2202,7 @@ def test_p2_kuaishou_cache_bounded_per_user_and_lock_deadline():
     try:
         with deadline_scope(0.2):
             state, err = adapter._fetch_live_state(
-                "room1", {}, [{"did": "x"}], has_live_auth=False, cookie_sig="anon"
+                "room1", {}, [("anon", {"did": "x"}, False)]
             )
         assert state is None and err and "超时" in err
     finally:
@@ -2730,3 +2803,448 @@ def test_pipixia_title_fallback_when_content_empty():
     # no title anywhere -> stable placeholder
     it3 = {"item_id_str": "3", "content": "", "video": vid}
     assert ppx_mod._build_from_item("u", it3, "3").title == "皮皮虾 3"
+
+
+def test_v020_recording_finalize_keeps_segments_on_failure(tmp_path: Path, monkeypatch):
+    mw_main = _load_media_worker_main(monkeypatch)
+    try:
+        reported = []
+        monkeypatch.setattr(mw_main, "_update_recording", lambda sid, payload: reported.append(payload))
+        monkeypatch.setattr(mw_main, "STORAGE_ROOT", tmp_path)
+        tmp_root = tmp_path / "tmp"
+        tmp_root.mkdir()
+
+        # All-zero segments: explicit failure, segments kept.
+        zero_dir = tmp_root / "zero"
+        zero_dir.mkdir()
+        (zero_dir / "part_000_0000.ts").write_bytes(b"")
+        mw_main._finalize_recording({"session_id": "44444444-4444-4444-4444-444444444444", "user_id": "u1", "temp_dir": str(zero_dir)})
+        assert reported[-1]["status"] == "failed"
+        assert "zero bytes" in reported[-1]["error_message"]
+        assert (zero_dir / "part_000_0000.ts").exists()
+
+        # Insufficient disk space for merge: explicit failure, segments kept.
+        seg_dir = tmp_root / "seg"
+        seg_dir.mkdir()
+        (seg_dir / "part_000_0000.ts").write_bytes(b"x" * 1024)
+        monkeypatch.setattr(mw_main.shutil, "disk_usage", lambda p: type("U", (), {"free": 1024})())
+        mw_main._finalize_recording({"session_id": "55555555-5555-5555-5555-555555555555", "user_id": "u1", "temp_dir": str(seg_dir)})
+        assert reported[-1]["status"] == "failed"
+        assert "insufficient disk space" in reported[-1]["error_message"]
+        assert (seg_dir / "part_000_0000.ts").exists()
+    finally:
+        mw_main._http_client.close()
+
+
+def test_v020_recording_finalize_success_registers_and_cleans(tmp_path: Path, monkeypatch):
+    mw_main = _load_media_worker_main(monkeypatch)
+    try:
+        reported = []
+        registered = []
+        monkeypatch.setattr(mw_main, "_update_recording", lambda sid, payload: reported.append(payload))
+        monkeypatch.setattr(mw_main, "_register_media", lambda payload: registered.append(payload) or "66666666-6666-6666-6666-666666666666")
+        monkeypatch.setattr(mw_main, "_get_recording_meta", lambda sid: {"streamer_name": "tester", "stream_title": ""})
+        monkeypatch.setattr(mw_main, "STORAGE_ROOT", tmp_path)
+        tmp_root = tmp_path / "tmp"
+        tmp_root.mkdir()
+        seg_dir = tmp_root / "ok"
+        seg_dir.mkdir()
+        seg = seg_dir / "part_000_0000.ts"
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+             "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=10",
+             "-f", "lavfi", "-i", "sine=duration=2",
+             "-c:v", "libx264", "-c:a", "aac", "-shortest", str(seg)],
+            check=True,
+        )
+        mw_main._finalize_recording({"session_id": "77777777-7777-7777-7777-777777777777", "user_id": "u1", "temp_dir": str(seg_dir), "platform_code": "twitch"})
+        assert reported[-1]["status"] == "completed"
+        assert reported[-1]["file_size_bytes"] > 0
+        assert reported[-1]["final_media_file_id"] == "66666666-6666-6666-6666-666666666666"
+        assert registered and registered[0]["file_size_bytes"] > 0
+        out = tmp_path / registered[0]["storage_path"]
+        assert out.exists() and out.stat().st_size > 0
+        assert not seg_dir.exists()
+    finally:
+        mw_main._http_client.close()
+
+
+def test_v020_kuaishou_room_missing_vs_offline() -> None:
+    """errorType 22 with an empty author block means the /u/<id> page does not
+    exist (numeric UID / wrong ID), while a real offline streamer keeps a
+    populated author block — the latter must stay a clean "offline"."""
+    from adapters.platforms.live.kuaishou.adapter import _ks_room_missing
+
+    missing_22 = {"type": 22, "title": "错误代码22", "content": "浏览其他内容", "url": "/"}
+    # Nonexistent page: errorType 22 + empty author (the 455810139 case).
+    assert _ks_room_missing({"isLiving": False, "errorType": missing_22, "author": {}}) is True
+    assert _ks_room_missing({"isLiving": False, "errorType": missing_22, "author": {"name": "  ", "id": ""}}) is True
+    assert _ks_room_missing({"isLiving": False, "errorType": missing_22}) is True
+    # Real offline streamer: populated author block => offline, not missing.
+    assert _ks_room_missing({"isLiving": False, "errorType": None, "author": {"name": "糖宝儿", "id": "CB20210413"}}) is False
+    assert _ks_room_missing({"isLiving": False, "errorType": missing_22, "author": {"name": "糖宝儿", "id": "CB20210413"}}) is False
+    # WAF rate-limit state is handled elsewhere, never as "room missing".
+    assert _ks_room_missing({"isLiving": False, "errorType": {"type": 2, "title": "请求过快，请稍后重试"}, "author": {}}) is False
+    # Never classify a living room as missing, even with odd error metadata.
+    assert _ks_room_missing({"isLiving": True, "errorType": missing_22, "author": {}}) is False
+    # Malformed input must not raise.
+    assert _ks_room_missing(None) is False
+    assert _ks_room_missing("n/a") is False
+    assert _ks_room_missing({"isLiving": False, "errorType": "22", "author": {}}) is False
+
+
+def test_v020_kuaishou_round_robin_anon_cooldown_and_captcha(tmp_path, monkeypatch):
+    """Round-robin distributes requests across all authenticated cookies,
+    benches captcha'd cookies on later checks, and enforces anon cooldown so
+    full-pool rate limit stops firing upstream requests (and avoids false
+    '重新导出' cookie-expired alerts)."""
+    from adapters.platforms.live.kuaishou import adapter as ks_mod
+
+    class _FakeResp:
+        def __init__(self, text: str, status_code: int = 200):
+            self.text = text
+            self.status_code = status_code
+            self.url = "https://live.kuaishou.com/u/room"
+
+    LIVE_HTML = (
+        '<script>window.__INITIAL_STATE__={"liveroom":{"playList":['
+        '{"isLiving":true,"author":{"name":"主播"},'
+        '"liveStream":{"caption":"直播","playUrls":{"h264":{"adaptationSet":'
+        '{"representation":[{"bitrate":2000,"name":"超清","url":"https://pull.example.com/a.flv"}]}}}}}]}};</script>'
+    )
+    RL_HTML = (
+        '<script>window.__INITIAL_STATE__={"liveroom":{"playList":['
+        '{"isLiving":false,"errorType":{"type":2,"title":"请求过快，请稍后重试"}}]}};</script>'
+    )
+    CAPTCHA_HTML = (
+        '<script>window.__INITIAL_STATE__={"liveroom":{"playList":['
+        '{"isLiving":false,"errorType":{"type":400002,"title":"请完成滑块验证"}}]}};</script>'
+    )
+
+    c_files = []
+    for tag in ("c1", "c2", "c3"):
+        p = tmp_path / f"{tag}.txt"
+        p.write_text(f"live.kuaishou.com\tFALSE\t/\tFALSE\t0\tkuaishou.live.bfb1s\t{tag}\n")
+        c_files.append(str(p))
+
+    monkeypatch.setattr(ks_mod, "validate_external_url", lambda u, allow_private=False: u)
+    monkeypatch.setattr(ks_mod, "_KS_MIN_INTERVAL_SECONDS", 0.0)
+    ks_mod._KS_STATE_CACHE.clear()
+    ks_mod._KS_PRINCIPAL_CACHE.clear()
+    ks_mod._KS_COOLDOWN_BY_COOKIE.clear()
+    ks_mod._KS_COOKIE_CAPTCHA_UNTIL.clear()
+    ks_mod._KS_ANON_BLOCKED_UNTIL = 0.0
+    ks_mod._KS_RR_CURSOR = 0
+
+    used_tokens = []
+    monkeypatch.setattr(
+        ks_mod,
+        "impersonate_request",
+        lambda method, url, **kw: (used_tokens.append((kw.get("cookies") or {}).get("kuaishou.live.bfb1s")), _FakeResp(LIVE_HTML))[1],
+    )
+    adapter = ks_mod.KuaishouLiveAdapter(YtDlpEngine(), GalleryDlEngine())
+    for idx in range(3):
+        info = adapter.check_live(f"https://live.kuaishou.com/u/room{idx}", cookie_files=c_files)
+        assert info.is_live is True
+    assert used_tokens == ["c1", "c2", "c3"]
+
+    # Captcha on c1 benches c1 so the next check skips it completely.
+    ks_mod._KS_STATE_CACHE.clear()
+    ks_mod._KS_COOLDOWN_BY_COOKIE.clear()
+    ks_mod._KS_COOKIE_CAPTCHA_UNTIL.clear()
+    ks_mod._KS_ANON_BLOCKED_UNTIL = 0.0
+    ks_mod._KS_RR_CURSOR = 0
+    cap_calls = []
+
+    def _cap_mock(method, url, **kw):
+        tok = (kw.get("cookies") or {}).get("kuaishou.live.bfb1s")
+        cap_calls.append(tok)
+        return _FakeResp(CAPTCHA_HTML if tok == "c1" else LIVE_HTML)
+
+    monkeypatch.setattr(ks_mod, "impersonate_request", _cap_mock)
+    assert adapter.check_live("https://live.kuaishou.com/u/r_cap1", cookie_files=c_files[:2]).is_live is True
+    assert cap_calls == ["c1", "c2"]
+    assert adapter.check_live("https://live.kuaishou.com/u/r_cap2", cookie_files=c_files[:2]).is_live is True
+    assert cap_calls == ["c1", "c2", "c2"]
+
+    # Full-pool rate limit benches all cookies + anon; subsequent call makes 0 HTTP requests.
+    ks_mod._KS_STATE_CACHE.clear()
+    ks_mod._KS_COOLDOWN_BY_COOKIE.clear()
+    ks_mod._KS_COOKIE_CAPTCHA_UNTIL.clear()
+    ks_mod._KS_ANON_BLOCKED_UNTIL = 0.0
+    ks_mod._KS_RR_CURSOR = 0
+    rl_calls = []
+    monkeypatch.setattr(
+        ks_mod,
+        "impersonate_request",
+        lambda method, url, **kw: (rl_calls.append((kw.get("cookies") or {}).get("kuaishou.live.bfb1s") or "anon"), _FakeResp(RL_HTML))[1],
+    )
+    res1 = adapter.check_live("https://live.kuaishou.com/u/r_rl1", cookie_files=c_files[:2])
+    assert res1.is_live is False
+    assert res1.error and "冷却" in res1.error
+    assert "重新导出" not in res1.error
+    assert len(rl_calls) == 3
+
+    res2 = adapter.check_live("https://live.kuaishou.com/u/r_rl2", cookie_files=c_files[:2])
+    assert res2.is_live is False
+    assert res2.error and "冷却" in res2.error
+    assert len(rl_calls) == 3
+
+
+def test_v020_xiaohongshu_short_link_and_cookie_pool(tmp_path, monkeypatch):
+    """Regression suite for parser, recorder, and media-worker fixes synced in v0.2.0."""
+    import json
+    import time
+    from adapters.platforms.video.xiaohongshu import adapter as xhs_mod
+    from app import cookie_checker
+    from app.impersonate import ImpersonateResponse, impersonate_request
+    from app.security import deadline_scope
+
+    # 1. Xiaohongshu xhslink.com short link resolves cleanly without invalid allow_redirects/headers access
+    xhs_calls = []
+    note_html = (
+        '<script>window.__INITIAL_STATE__={"note":{"noteDetailMap":{"65a1b2c3d4e5f6a7b8c9d0e1":{"note":{'
+        '"noteId":"65a1b2c3d4e5f6a7b8c9d0e1","title":"测试笔记","type":"normal",'
+        '"user":{"nickname":"小红薯","userId":"u123"},'
+        '"imageList":[{"urlDefault":"https://sns-webpic-qc.xhscdn.com/pic1.jpg"}]}}}}}</script>'
+    )
+
+    def _fake_xhs_imp(method, url, **kw):
+        assert "allow_redirects" not in kw
+        xhs_calls.append((url, kw.get("cookie_entries")))
+        if "xhslink.com" in url:
+            assert kw.get("cookie_entries") is None
+            return ImpersonateResponse(200, note_html, "https://www.xiaohongshu.com/explore/65a1b2c3d4e5f6a7b8c9d0e1")
+        return ImpersonateResponse(200, note_html, url)
+
+    monkeypatch.setattr(xhs_mod, "impersonate_request", _fake_xhs_imp)
+    monkeypatch.setattr(xhs_mod, "validate_external_url", lambda u, allow_private=False: u)
+    xhs_res = xhs_mod._parse_xiaohongshu_native("http://xhslink.com/a/test123")
+    assert xhs_res is not None
+    assert xhs_res.platform_code == "xiaohongshu"
+    assert xhs_res.title == "测试笔记"
+    assert len(xhs_res.items) == 1
+    assert len(xhs_calls) == 1
+
+    # 5. impersonate_request respects expired deadline_scope immediately.
+    # deadline_scope enforces a 0.1s floor, so sleep past 0.1s to expire it.
+    with deadline_scope(0.1):
+        time.sleep(0.12)
+        with pytest.raises(TimeoutError):
+            impersonate_request("GET", "https://example.com/")
+
+    # 6. Multi-cookie health_by_code validates every cookie in the pool.
+    reg = PlatformRegistry()
+    monkeypatch.setattr(reg.ytdlp, "binary_path", lambda: "/usr/bin/yt-dlp")
+    monkeypatch.setattr(reg.gallerydl, "binary_path", lambda: "/usr/bin/gallery-dl")
+    monkeypatch.setattr(
+        "app.registry.validate_platform_cookie",
+        lambda code, cf: (
+            {"valid": True, "cookie_status": "valid", "account": "acc1"}
+            if "ok" in str(cf)
+            else {"valid": False, "cookie_status": "expired", "error": "expired"}
+        ),
+    )
+    h = reg.health_by_code(
+        "kuaishou",
+        cookie_file="/tmp/ok.txt",
+        labeled_cookie_files=[("大号", "/tmp/ok.txt"), ("小号", "/tmp/bad.txt")],
+    )
+    assert h["healthy"] is True
+    assert h["cookie_status"] == "partial"
+    assert "小号" in str(h["message"])
+
+    # 7. media-worker _update_recording retries transient errors.
+    mw = _load_media_worker_main(monkeypatch)
+    attempts = {"n": 0}
+
+    class _FakeResp200:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+    def _flaky_patch(*args, **kwargs):
+        attempts["n"] += 1
+        if attempts["n"] < 2:
+            raise RuntimeError("temporary api timeout")
+        return _FakeResp200()
+
+    monkeypatch.setattr(mw._http_client, "patch", _flaky_patch)
+    monkeypatch.setattr(mw.time, "sleep", lambda _s: None)
+    assert mw._update_recording("00000000-0000-0000-0000-000000000001", {"status": "completed"}, retries=3) is True
+    assert attempts["n"] == 2
+
+
+def test_kuaishou_cookie_check_live_timeout_retry_and_no_false_expired(tmp_path, monkeypatch):
+    """Transient live.kuaishou.com timeout must retry once, and persistent live
+    timeout / 5xx must report check_error instead of falsely reporting expired
+    when www.kuaishou.com answers 200 with no login."""
+    import httpx
+    from app import cookie_checker
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload=None, text: str = ""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+            self.headers = {"content-type": "application/json" if payload is not None else "text/html"}
+
+        def json(self):
+            return self._payload
+
+    for _k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(_k, raising=False)
+    monkeypatch.setattr(
+        cookie_checker.socket,
+        "getaddrinfo",
+        lambda host, port, family=0, type=0: [(2, 1, 6, "", ("8.8.8.8", port))],
+    )
+
+    ks_live_cookie = tmp_path / "ks_live.txt"
+    ks_live_cookie.write_text(
+        "# Netscape HTTP Cookie File\n"
+        "#HttpOnly_live.kuaishou.com\tFALSE\t/\tTRUE\t0\tkuaishou.live.web_st\tlive_st_val\n"
+        ".kuaishou.com\tTRUE\t/\tFALSE\t0\tuserId\t987654321\n"
+    )
+    LIVE_OK_HTML = (
+        '<script>window.__INITIAL_STATE__={"user":{"name":"","userInfoQuery":'
+        '{"ownerInfo":{"id":"u1","name":"大风车Yuia"}}}};</script>'
+    )
+
+    # Case 1: first GET to live.kuaishou.com times out, retry succeeds.
+    get_calls = {"n": 0}
+
+    class _FlakyLiveClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def build_request(self, method, url, **kwargs):
+            return (method, url, kwargs)
+
+        def send(self, req):
+            return _FakeResp(200, {"data": {"visionOwnerInfo": None}})
+
+        def get(self, url, **kwargs):
+            get_calls["n"] += 1
+            if get_calls["n"] == 1:
+                raise httpx.ConnectTimeout("transient connect stall")
+            return _FakeResp(200, text=LIVE_OK_HTML)
+
+    monkeypatch.setattr(httpx, "Client", _FlakyLiveClient)
+    res_retry = cookie_checker.validate_platform_cookie("kuaishou", str(ks_live_cookie))
+    assert res_retry["valid"] is True
+    assert res_retry["cookie_status"] == "valid"
+    assert res_retry["account"] == "大风车Yuia"
+    assert get_calls["n"] == 2
+
+    # Case 2: live.kuaishou.com times out persistently while www returns 200 (not logged in)
+    # -> must report check_error, never falsely report expired.
+    class _AlwaysTimeoutLiveClient(_FlakyLiveClient):
+        def get(self, url, **kwargs):
+            raise httpx.ConnectTimeout("live.kuaishou.com unreachable")
+
+    monkeypatch.setattr(httpx, "Client", _AlwaysTimeoutLiveClient)
+    res_timeout = cookie_checker.validate_platform_cookie("kuaishou", str(ks_live_cookie))
+    assert res_timeout["valid"] is False
+    assert res_timeout["cookie_status"] == "check_error"
+
+    # Case 3: live.kuaishou.com returns HTTP 503 while www returns 200 (not logged in)
+    # -> must report check_error, not expired.
+    class _Live503Client(_FlakyLiveClient):
+        def get(self, url, **kwargs):
+            return _FakeResp(503, text="Service Unavailable")
+
+    monkeypatch.setattr(httpx, "Client", _Live503Client)
+    res_503 = cookie_checker.validate_platform_cookie("kuaishou", str(ks_live_cookie))
+    assert res_503["valid"] is False
+    assert res_503["cookie_status"] == "check_error"
+
+    # Case 4: live.kuaishou.com times out, but www.kuaishou.com confirms valid login -> still valid.
+    class _TimeoutLiveValidWwwClient(_AlwaysTimeoutLiveClient):
+        def send(self, req):
+            return _FakeResp(200, {"data": {"visionOwnerInfo": {"id": "3xabc", "name": "主站用户"}}})
+
+    monkeypatch.setattr(httpx, "Client", _TimeoutLiveValidWwwClient)
+    res_www_ok = cookie_checker.validate_platform_cookie("kuaishou", str(ks_live_cookie))
+    assert res_www_ok["valid"] is True
+    assert res_www_ok["cookie_status"] == "valid"
+    assert res_www_ok["account"] == "主站用户"
+
+
+def test_kuaishou_captcha_cooldown_duration_and_logging(tmp_path, monkeypatch, caplog):
+    """Slider captcha (400002) benches the affected cookie for a sustained cooldown
+    (>= 600s, not 60s) without blocking a freshly imported cookie, and logs a
+    redacted warning without exposing raw cookie values."""
+    import logging
+    import time
+    from adapters.platforms.live.kuaishou import adapter as ks_mod
+
+    class _FakeResp:
+        def __init__(self, text: str, status_code: int = 200):
+            self.text = text
+            self.status_code = status_code
+            self.url = "https://live.kuaishou.com/u/room"
+
+    CAPTCHA_HTML = (
+        '<script>window.__INITIAL_STATE__={"liveroom":{"playList":['
+        '{"isLiving":false,"errorType":{"type":400002,"title":"请完成滑块验证"}}]}};</script>'
+    )
+    LIVE_HTML = (
+        '<script>window.__INITIAL_STATE__={"liveroom":{"playList":['
+        '{"isLiving":true,"author":{"name":"主播"},'
+        '"liveStream":{"caption":"直播","playUrls":{"h264":{"adaptationSet":'
+        '{"representation":[{"bitrate":2000,"name":"超清","url":"https://pull.example.com/a.flv"}]}}}}}]}};</script>'
+    )
+
+    secret_val = "super_secret_kuaishou_token_xyz"
+    old_cookie = tmp_path / "old.txt"
+    old_cookie.write_text(f"live.kuaishou.com\tFALSE\t/\tFALSE\t0\tkuaishou.live.bfb1s\t{secret_val}\n")
+    new_cookie = tmp_path / "new.txt"
+    new_cookie.write_text("live.kuaishou.com\tFALSE\t/\tFALSE\t0\tkuaishou.live.bfb1s\tfresh_token_abc\n")
+
+    monkeypatch.setattr(ks_mod, "validate_external_url", lambda u, allow_private=False: u)
+    monkeypatch.setattr(ks_mod, "_KS_MIN_INTERVAL_SECONDS", 0.0)
+    ks_mod._KS_STATE_CACHE.clear()
+    ks_mod._KS_PRINCIPAL_CACHE.clear()
+    ks_mod._KS_COOLDOWN_BY_COOKIE.clear()
+    ks_mod._KS_COOKIE_CAPTCHA_UNTIL.clear()
+    ks_mod._KS_ANON_BLOCKED_UNTIL = 0.0
+    ks_mod._KS_RR_CURSOR = 0
+
+    def _mock_req(method, url, **kw):
+        tok = (kw.get("cookies") or {}).get("kuaishou.live.bfb1s")
+        if tok == "fresh_token_abc":
+            return _FakeResp(LIVE_HTML)
+        return _FakeResp(CAPTCHA_HTML)
+
+    monkeypatch.setattr(ks_mod, "impersonate_request", _mock_req)
+    adapter = ks_mod.KuaishouLiveAdapter(YtDlpEngine(), GalleryDlEngine())
+
+    before = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger=ks_mod.logger.name):
+        res_cap = adapter.check_live("https://live.kuaishou.com/u/room_cap", cookie_files=[str(old_cookie)])
+    assert res_cap.is_live is False
+    assert res_cap.error and "滑块" in res_cap.error
+
+    # Affected cookie must be benched for >= 600s (not 60s).
+    auth_sigs = [sig for sig in ks_mod._KS_COOKIE_CAPTCHA_UNTIL if sig != "anon"]
+    assert len(auth_sigs) == 1
+    remaining = ks_mod._KS_COOKIE_CAPTCHA_UNTIL[auth_sigs[0]] - before
+    assert remaining >= 600.0
+
+    # Warning was logged with cookie signature prefix and never leaks raw token.
+    warn_text = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert auth_sigs[0][:8] in warn_text
+    assert secret_val not in warn_text
+
+    # Freshly imported cookie works immediately despite old cookie being benched.
+    res_new = adapter.check_live("https://live.kuaishou.com/u/room_cap", cookie_files=[str(new_cookie)])
+    assert res_new.is_live is True
+

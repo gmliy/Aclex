@@ -237,36 +237,41 @@ def _parse_xiaohongshu_native(url: str, cookie_file: Optional[str] = None) -> Op
 
     target_url = safe_url
     host = (urlparse(target_url).hostname or "").lower()
-    # Resolve xhslink.com short URLs with SSRF validation
+    r = None
+    # Resolve xhslink.com short URLs without leaking user cookies to the
+    # redirector host. impersonate_request follows redirects safely with SSRF
+    # validation on every hop and exposes the canonical URL on r_short.url.
     if host == "xhslink.com" or host.endswith(".xhslink.com"):
         r_short = impersonate_request(
             "GET",
             target_url,
             headers={"User-Agent": PC_UA, "Accept-Language": "zh-CN,zh;q=0.9"},
-            allow_redirects=False,
             timeout=12.0,
         )
-        loc = r_short.headers.get("location") or ""
-        if loc:
+        resolved = str(r_short.url or "").strip()
+        if resolved:
             target_url = validate_external_url(
-                urljoin(target_url, loc), allow_private=config.allow_private_urls
+                urljoin(target_url, resolved), allow_private=config.allow_private_urls
             )
+        if not cookie_entries and r_short.status_code == 200:
+            r = r_short
 
     m_id = re.search(r"/(?:explore|discovery/item|notes)/([0-9a-fA-F]{16,32})", target_url)
     note_id = m_id.group(1) if m_id else None
 
-    r = impersonate_request(
-        "GET",
-        target_url,
-        headers={
-            "User-Agent": PC_UA,
-            "Accept-Language": "zh-CN,zh;q=0.9",
-            "Referer": "https://www.xiaohongshu.com/explore",
-        },
-        cookie_entries=cookie_entries or None,
-        default_cookie_domain=".xiaohongshu.com",
-        timeout=15.0,
-    )
+    if r is None:
+        r = impersonate_request(
+            "GET",
+            target_url,
+            headers={
+                "User-Agent": PC_UA,
+                "Accept-Language": "zh-CN,zh;q=0.9",
+                "Referer": "https://www.xiaohongshu.com/explore",
+            },
+            cookie_entries=cookie_entries or None,
+            default_cookie_domain=".xiaohongshu.com",
+            timeout=15.0,
+        )
     if r.status_code != 200:
         return None
     final_url = str(r.url or "")

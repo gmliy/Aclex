@@ -23,7 +23,7 @@ class ParserConfig:
     parse_timeout_seconds: int = _env_int("PARSE_TIMEOUT_SECONDS", 90, minimum=5)
     gallerydl_parse_max_items: int = _env_int("GALLERYDL_PARSE_MAX_ITEMS", 100, minimum=0)
     worker_concurrency: int = _env_int("PARSER_CONCURRENCY", 4, minimum=1)
-    app_version: str = os.getenv("APP_VERSION", "0.1.0")
+    app_version: str = os.getenv("APP_VERSION", "0.2.0")
     host: str = os.getenv("PARSER_HOST", "0.0.0.0")
     port: int = _env_int("PARSER_PORT", 8090, minimum=1)
     # Optional public no-watermark resolver used by the Pipixia adapter as a

@@ -46,7 +46,7 @@ MAX_DOWNLOAD_SIZE_MB = _env_int("MAX_DOWNLOAD_SIZE_MB", 10240, minimum=0)
 TASK_TIMEOUT_SECONDS = _env_int("TASK_TIMEOUT_SECONDS", 3600, minimum=60)
 DOWNLOADER_CONCURRENCY = _env_int("DOWNLOADER_CONCURRENCY", 3, minimum=1)
 ALLOW_PRIVATE_URLS = os.getenv("ALLOW_PRIVATE_NETWORK_URLS", "false").lower() == "true"
-APP_VERSION = os.getenv("APP_VERSION", "0.1.0")
+APP_VERSION = os.getenv("APP_VERSION", "0.2.0")
 WORKER_ID = f"downloader-{socket.gethostname()}"
 
 PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")

@@ -19,6 +19,7 @@ OpenAPI 契约文件：[packages/contracts/openapi.yaml](../packages/contracts/o
 - `Authorization: Bearer <jwt_token>`（通过 `POST /api/v1/auth/login` 获取）
 - `X-API-Key: aclex_live_...`（通过 `POST /api/v1/auth/api-keys` 或 `aclex apikey` 生成）
 - 媒体流/下载/SSE 签名票据：`?token=<ticket>`（通过 `POST /api/v1/auth/stream-token` 签发，或由 `POST /api/v1/parser/auto` 自动附加到 `download_urls` / `zip_url`）
+- API Key 权限（`scopes`）：`parse` 仅解析（只能调用 `POST /api/v1/parser/auto` 并下载该次结果，适合苹果快捷指令）、`read` 只读、`write` 写入、`admin` 管理员。创建时可绑定保存位置 `save_to`（空=跟随后台自动保存位置，`none`=仅手机，`local`/`openlist`/`r2`/`s3`/`default`）与目录 `save_dir`；绑定后解析请求里的 `save_to`/`target_dir` 不再生效，仅解析密钥也不能在请求里自选保存位置。`rate_limit_per_min` 显式传 `0` 表示不限次（多人共用一把密钥时用），不传默认 60/min。
 - 默认无未认证回退：未带有效凭据的请求一律返回 `401`。仅显式设置 `ALLOW_UNAUTHENTICATED_ADMIN=true` 时才回退到初始管理员（仅适用于可信内网）。
 
 ## 核心接口列表
@@ -29,12 +30,12 @@ OpenAPI 契约文件：[packages/contracts/openapi.yaml](../packages/contracts/o
 | 认证 | `GET /api/v1/auth/me` | 获取当前用户信息与每日解析/存储配额 |
 | 认证 | `POST /api/v1/auth/change-password` | 修改当前账号密码 |
 | 认证 | `POST /api/v1/auth/stream-token` | 签发短期媒体/SSE 签名票据（`purpose`: `media` / `sse`） |
-| API Key | `GET/POST /api/v1/auth/api-keys`, `DELETE /api/v1/auth/api-keys/{id}` | API Key 列表、创建（支持 `scopes` / `rate_limit_per_min`）与吊销 |
+| API Key | `GET/POST /api/v1/auth/api-keys`, `DELETE /api/v1/auth/api-keys/{id}` | API Key 列表、创建（支持 `scopes` / `save_to` / `save_dir` / `rate_limit_per_min`）与吊销 |
 | 设置 | `GET/PUT /api/v1/auth/settings` | 录制分段、并发上限、存储后端（`local`/`r2`/`s3`/`openlist`）、`storage_delete_local`、R2/S3/OpenList 配置与 Webhook |
 | 平台 | `GET /api/v1/platforms`, `PATCH /api/v1/platforms/{code}` | 平台列表（含 `cookie_required` 标识）与启停控制 |
 | 平台 | `POST /api/v1/platforms/{code}/credentials` | AES-256-GCM 加密保存平台 Cookie |
 | 平台 | `POST /api/v1/platforms/{code}/health-check` | 平台适配器与 Cookie 登录态健康检查 |
-| 同步解析（快捷指令） | `POST /api/v1/parser/auto` | 同步解析视频/图集/实况图；支持 `url`、`media_kind`、`live_photo_mode`（`video`/`motion`/`mov`/`livp`/`both`/`image`），返回带签名票据的 `download_urls`、`motion_photo_urls`、`items[]`、`zip_url` 等 |
+| 同步解析（快捷指令） | `POST /api/v1/parser/auto` | 同步解析视频/图集/实况图；支持 `url`、`media_kind`、`live_photo_mode`（`video`/`motion`/`mov`/`livp`/`both`/`image`），返回带签名票据的 `download_urls`、`motion_photo_urls`、`items[]`、`zip_url`，以及直链优先的 `preferred_download_urls` / `fallback_download_urls` / `download_mode`（`direct`/`mixed`/`proxy`）/ `download_headers` |
 | 异步解析 | `POST /api/v1/parser/video`, `POST /api/v1/images/parse` | 单条/批量异步解析（支持 `media_kind: auto|video|image`） |
 | 解析任务与代理下载 | `GET/DELETE /api/v1/parser/tasks`, `GET /api/v1/parser/tasks/{id}`, `GET /api/v1/images/tasks` | 解析历史查询、详情与清空 |
 | 代理流式下载 | `GET /api/v1/parser/tasks/{id}/media` | 零落盘代理预览/下载，支持 `download=1`、`index=N`、`part=video\|mov\|livp\|motion`、`all=1`、`live_mode=motion\|livp`、`kind=thumb`、`token=...`，以及 DASH/HLS 自动混流 |
@@ -63,6 +64,8 @@ curl -sS -X POST "https://你的域名/api/v1/parser/auto" \
     "live_photo_mode": "motion"
   }'
 ```
+
+下载时优先用 `preferred_download_urls[i]`（抖音/快手/皮皮虾/微博为平台直链，微博需带 `download_headers` 里的 `Referer`；其余平台为服务器中转地址），失败再用同下标的 `fallback_download_urls[i]` 重试。`download_urls` 保持中转地址不变，兼容旧版快捷指令。
 
 ### 2. 测试对象存储 / OpenList 连接 (`POST /api/v1/storage/test`)
 

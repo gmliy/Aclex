@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       extra_tag:
-        description: "Extra image tag to publish (e.g. v0.1.0), optional"
+        description: "Extra image tag to publish (e.g. v0.2.0), optional"
         required: false
         type: string
 

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -15,6 +16,12 @@ import (
 	"github.com/gmliy/aclex/apps/api/pkg/response"
 	"github.com/gmliy/aclex/apps/api/pkg/security"
 )
+
+// maxPlatformCredentials caps how many cookie accounts a user may store per
+// platform. The parser rotates through them when one session gets Kuaishou-
+// style "请求过快" rate limiting, so the bound keeps fan-out and temp-file
+// churn predictable.
+const maxPlatformCredentials = 8
 
 func isPlatformCookieRequired(code string) bool {
 	switch strings.ToLower(strings.TrimSpace(code)) {
@@ -150,6 +157,32 @@ func (s *Server) SavePlatformCredentials(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// A new label grows the rotation pool; bound it so a runaway loop (or a
+	// confused user) cannot stack hundreds of encrypted credentials per platform.
+	var labelExists bool
+	if err := s.DB.Pool.QueryRow(r.Context(),
+		`SELECT EXISTS(SELECT 1 FROM platform_credentials WHERE user_id = $1::uuid AND platform_id = $2::uuid AND label = $3)`,
+		uid, platformID, req.Label,
+	).Scan(&labelExists); err != nil {
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to check credential label")
+		return
+	}
+	if !labelExists {
+		var credCount int
+		if err := s.DB.Pool.QueryRow(r.Context(),
+			`SELECT COUNT(*) FROM platform_credentials WHERE user_id = $1::uuid AND platform_id = $2::uuid`,
+			uid, platformID,
+		).Scan(&credCount); err != nil {
+			response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to count credentials")
+			return
+		}
+		if credCount >= maxPlatformCredentials {
+			response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument,
+				"credential pool limit reached (max 8 cookies per platform); delete an unused label first")
+			return
+		}
+	}
+
 	ciphertext, nonce, err := security.EncryptAESGCM(s.Cfg.CredentialEncryptionKey, []byte(req.Payload))
 	if err != nil {
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "credential encryption failed; verify CREDENTIAL_ENCRYPTION_KEY")
@@ -240,10 +273,12 @@ func (s *Server) InternalGetPlatformCredential(w http.ResponseWriter, r *http.Re
 		}
 	}
 
-	var credType string
-	var ciphertext, nonce []byte
-	err := s.DB.Pool.QueryRow(r.Context(), `
-		SELECT pc.credential_type, pc.encrypted_payload, pc.nonce
+	// Return every active credential (newest first) so callers such as the
+	// parser can rotate through a cookie pool when one session is rate-limited.
+	// The top-level credential_type/payload fields keep returning the newest
+	// credential for backward compatibility with single-cookie consumers.
+	rows, err := s.DB.Pool.Query(r.Context(), `
+		SELECT pc.label, pc.credential_type, pc.encrypted_payload, pc.nonce
 		FROM platform_credentials pc
 		JOIN platforms p ON p.id = pc.platform_id
 		WHERE pc.user_id = $1::uuid
@@ -252,28 +287,146 @@ func (s *Server) InternalGetPlatformCredential(w http.ResponseWriter, r *http.Re
 		  AND pc.is_active = TRUE
 		  AND (pc.expires_at IS NULL OR pc.expires_at > NOW())
 		ORDER BY pc.updated_at DESC
-		LIMIT 1
-	`, userID, platformCode).Scan(&credType, &ciphertext, &nonce)
+		LIMIT 16
+	`, userID, platformCode)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			response.Error(w, http.StatusNotFound, response.CodeNotFound, "no active credentials found")
-			return
-		}
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to load platform credentials")
 		return
 	}
+	defer rows.Close()
 
-	plaintext, err := security.DecryptAESGCM(s.Cfg.CredentialEncryptionKey, ciphertext, nonce)
-	if err != nil {
-		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to decrypt platform credentials")
+	type credItem struct {
+		Label          string `json:"label"`
+		CredentialType string `json:"credential_type"`
+		Payload        string `json:"payload"`
+	}
+	credentials := make([]credItem, 0, 4)
+	for rows.Next() {
+		var label, credType string
+		var ciphertext, nonce []byte
+		if err := rows.Scan(&label, &credType, &ciphertext, &nonce); err != nil {
+			response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to read platform credentials")
+			return
+		}
+		plaintext, err := security.DecryptAESGCM(s.Cfg.CredentialEncryptionKey, ciphertext, nonce)
+		if err != nil {
+			s.Logger.Warn("failed to decrypt platform credential for internal handout",
+				"platform_code", platformCode, "label", label, "error", err)
+			continue
+		}
+		credentials = append(credentials, credItem{
+			Label:          label,
+			CredentialType: credType,
+			Payload:        string(plaintext),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to read platform credentials")
+		return
+	}
+	if len(credentials) == 0 {
+		response.Error(w, http.StatusNotFound, response.CodeNotFound, "no active credentials found")
 		return
 	}
 
+	primary := credentials[0]
 	response.OK(w, map[string]any{
 		"platform_code":   platformCode,
-		"credential_type": credType,
-		"payload":         string(plaintext),
+		"credential_type": primary.CredentialType,
+		"payload":         primary.Payload,
+		"credentials":     credentials,
 	})
+}
+
+// ListPlatformCredentials returns credential metadata (never the payload) for
+// the signed-in user's platform, so the UI can manage a multi-account cookie pool.
+func (s *Server) ListPlatformCredentials(w http.ResponseWriter, r *http.Request) {
+	uid := middleware.UserIDFromContext(r.Context())
+	code := strings.ToLower(strings.TrimSpace(r.PathValue("code")))
+
+	var platformID string
+	if err := s.DB.Pool.QueryRow(r.Context(), `SELECT id::text FROM platforms WHERE code = $1`, code).Scan(&platformID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			response.Error(w, http.StatusNotFound, response.CodeNotFound, "platform not found")
+			return
+		}
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to load platform")
+		return
+	}
+
+	rows, err := s.DB.Pool.Query(r.Context(), `
+		SELECT label, credential_type, is_active, expires_at, last_verified_at, created_at, updated_at
+		FROM platform_credentials
+		WHERE user_id = $1::uuid AND platform_id = $2::uuid
+		ORDER BY updated_at DESC
+	`, uid, platformID)
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to list platform credentials")
+		return
+	}
+	defer rows.Close()
+
+	items := make([]map[string]any, 0, 4)
+	for rows.Next() {
+		var label, credType string
+		var isActive bool
+		var expiresAt, lastVerifiedAt, createdAt, updatedAt *time.Time
+		if err := rows.Scan(&label, &credType, &isActive, &expiresAt, &lastVerifiedAt, &createdAt, &updatedAt); err != nil {
+			response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to read platform credentials")
+			return
+		}
+		items = append(items, map[string]any{
+			"label":            label,
+			"credential_type":  credType,
+			"is_active":        isActive,
+			"expires_at":       expiresAt,
+			"last_verified_at": lastVerifiedAt,
+			"created_at":       createdAt,
+			"updated_at":       updatedAt,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to read platform credentials")
+		return
+	}
+	response.OK(w, items)
+}
+
+// DeletePlatformCredential removes one labeled cookie from the user's pool.
+func (s *Server) DeletePlatformCredential(w http.ResponseWriter, r *http.Request) {
+	uid := middleware.UserIDFromContext(r.Context())
+	code := strings.ToLower(strings.TrimSpace(r.PathValue("code")))
+	label := strings.TrimSpace(r.PathValue("label"))
+	if label == "" {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "credential label is required")
+		return
+	}
+
+	var platformID string
+	if err := s.DB.Pool.QueryRow(r.Context(), `SELECT id::text FROM platforms WHERE code = $1`, code).Scan(&platformID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			response.Error(w, http.StatusNotFound, response.CodeNotFound, "platform not found")
+			return
+		}
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to load platform")
+		return
+	}
+
+	cmd, err := s.DB.Pool.Exec(r.Context(), `
+		DELETE FROM platform_credentials
+		WHERE user_id = $1::uuid AND platform_id = $2::uuid AND label = $3
+	`, uid, platformID, label)
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to delete platform credential")
+		return
+	}
+	if cmd.RowsAffected() == 0 {
+		response.Error(w, http.StatusNotFound, response.CodeNotFound, "credential not found")
+		return
+	}
+
+	s.recordSystemLog(r.Context(), "api", "info", nil, &code, "platform credential deleted", map[string]any{"label": label})
+	response.OK(w, map[string]any{"platform_code": code, "label": label, "deleted": true})
 }
 
 func (s *Server) CheckPlatformHealth(w http.ResponseWriter, r *http.Request) {

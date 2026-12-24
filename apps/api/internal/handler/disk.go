@@ -2,6 +2,8 @@ package handler
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"syscall"
 )
 
@@ -49,7 +51,33 @@ func (s *Server) checkDiskWatermark() error {
 		return nil
 	}
 	bsize := uint64(st.Bsize)
-	totalBytes := st.Blocks * bsize
-	freeBytes := st.Bavail * bsize
-	return diskWatermarkError(totalBytes, freeBytes, minFreeGB, maxUsedPercent)
+	if err := diskWatermarkError(st.Blocks*bsize, st.Bavail*bsize, minFreeGB, maxUsedPercent); err != nil {
+		return err
+	}
+	// Recordings may live on a separate disk (bind mount); its space
+	// matters just as much. Skip when it is the same filesystem.
+	var rst syscall.Statfs_t
+	if err := syscall.Statfs(filepath.Join(s.Cfg.StorageRoot, "recordings"), &rst); err == nil && sameDevice(s.Cfg.StorageRoot, filepath.Join(s.Cfg.StorageRoot, "recordings")) == false {
+		rbsize := uint64(rst.Bsize)
+		return diskWatermarkError(rst.Blocks*rbsize, rst.Bavail*rbsize, minFreeGB, maxUsedPercent)
+	}
+	return nil
+}
+
+// sameDevice reports whether two paths live on the same filesystem.
+func sameDevice(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return true
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return true
+	}
+	as, aok := ai.Sys().(*syscall.Stat_t)
+	bs, bok := bi.Sys().(*syscall.Stat_t)
+	if !aok || !bok {
+		return true
+	}
+	return as.Dev == bs.Dev
 }

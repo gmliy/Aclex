@@ -1,0 +1,2 @@
+ALTER TABLE api_keys DROP COLUMN IF EXISTS save_dir;
+ALTER TABLE api_keys DROP COLUMN IF EXISTS save_to;

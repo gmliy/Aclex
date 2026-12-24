@@ -69,13 +69,20 @@ func TestFFmpegReconnectArgsHLSOmitsReconnectStreamed(t *testing.T) {
 	// Twitch HLS: -reconnect_streamed makes ffmpeg loop on segment EOF
 	// and record 0 bytes; it must not be passed for .m3u8 URLs.
 	hls := ffmpegReconnectArgs("https://aps12.playlist.ttvnw.net/v1/playlist/abc.m3u8?token=x")
-	for _, a := range hls {
+	hasHTTPPersistentOff := false
+	for i, a := range hls {
 		if a == "-reconnect_streamed" {
 			t.Fatalf("HLS args must not contain -reconnect_streamed: %v", hls)
+		}
+		if a == "-http_persistent" && i+1 < len(hls) && hls[i+1] == "0" {
+			hasHTTPPersistentOff = true
 		}
 	}
 	if len(hls) == 0 {
 		t.Fatal("HLS args should still enable -reconnect")
+	}
+	if !hasHTTPPersistentOff {
+		t.Fatalf("HLS args should disable -http_persistent to avoid FFmpeg 9.1 hls.c reload crash: %v", hls)
 	}
 	// Streamed FLV (Douyin) keeps -reconnect_streamed.
 	flv := ffmpegReconnectArgs("http://pull-flv.douyincdn.com/stage/stream.flv?sign=x")

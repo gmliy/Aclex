@@ -163,6 +163,8 @@ export function StatusBadge({ status, label }: { status: string; label?: string 
     healthy: { badge: "bg-status-success-bg text-status-success border-status-success-border", dot: "bg-status-success" },
     live: { badge: "bg-status-success-bg text-status-success border-status-success-border", dot: "bg-status-success", pulse: true },
     recording: { badge: "bg-status-danger-bg text-status-danger border-status-danger-border", dot: "bg-status-danger", pulse: true },
+    stopping: { badge: "bg-status-warning-bg text-status-warning border-status-warning-border", dot: "bg-status-warning", pulse: true },
+    finalizing: { badge: "bg-status-info-bg text-status-info border-status-info-border", dot: "bg-status-info", pulse: true },
     running: { badge: "bg-status-info-bg text-status-info border-status-info-border", dot: "bg-status-info", pulse: true },
     info: { badge: "bg-status-info-bg text-status-info border-status-info-border", dot: "bg-status-info" },
     queued: { badge: "bg-bg-secondary text-fg-secondary border-border-default", dot: "bg-fg-muted" },

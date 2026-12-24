@@ -77,7 +77,7 @@ aclex openlist  # attach OpenList container to aclex_default network
 
 ## 5-Step Apple Shortcuts Quick Start
 
-Create an API key (`aclex apikey iPhone` or Settings → API Keys), enable **Show in Share Sheet** (URLs + Text, fallback to Clipboard), and add 5 actions:
+Create a parse-only API key (`aclex apikey iPhone` or Settings → API Keys; optionally bind a save destination such as an OpenList folder — a parse-only key cannot view the library or delete anything, so it is safe to put in a Shortcut), enable **Show in Share Sheet** (URLs + Text, fallback to Clipboard), and add 5 actions:
 
 1. **Get Contents of URL**: `https://your-domain/api/v1/parser/auto`, Method **`POST`**, header `X-API-Key` = `aclex_live_your-key`, JSON body `url` = **Shortcut Input**, `media_kind` = `auto`, `live_photo_mode` = `video`.
 2. **Get Dictionary Value**: key `data.download_urls`.

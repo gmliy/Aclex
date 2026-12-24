@@ -94,7 +94,9 @@ func main() {
 	// Platforms
 	handleAuth("GET /api/v1/platforms", srv.ListPlatforms)
 	handleAuth("PATCH /api/v1/platforms/{code}", srv.TogglePlatform)
+	handleAuth("GET /api/v1/platforms/{code}/credentials", srv.ListPlatformCredentials)
 	handleAuth("POST /api/v1/platforms/{code}/credentials", srv.SavePlatformCredentials)
+	handleAuth("DELETE /api/v1/platforms/{code}/credentials/{label}", srv.DeletePlatformCredential)
 	handleAuth("POST /api/v1/platforms/{code}/health-check", srv.CheckPlatformHealth)
 
 	// Video & Image Parser

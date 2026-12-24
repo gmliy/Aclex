@@ -5,6 +5,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  Pencil,
   Plus,
   Radio,
   RefreshCw,
@@ -59,10 +60,22 @@ interface RecordingItem {
   id: string;
   live_room_id: string;
   status: string;
+  stage?: string;
   error_message?: string;
 }
 
+interface ActiveRecInfo {
+  id: string;
+  stage?: string;
+}
+
+function isCapturingRec(rec?: ActiveRecInfo): boolean {
+  return Boolean(rec && rec.stage !== "finalizing" && rec.stage !== "stopping");
+}
+
 type RoomStatusFilter = "all" | "recording" | "live" | "monitored" | "offline_err";
+
+const INTERVAL_PRESETS = [30, 60, 120, 180, 300, 600] as const;
 
 export default function LiveRoomsPage() {
   const { t } = useLocale();
@@ -77,7 +90,7 @@ export default function LiveRoomsPage() {
   const [searchText, setSearchText] = useState("");
   const [showAddForm, setShowAddForm] = useState(false);
   const [autoDetectedHint, setAutoDetectedHint] = useState<string | null>(null);
-  const [activeRecMap, setActiveRecMap] = useState<Record<string, string>>({});
+  const [activeRecMap, setActiveRecMap] = useState<Record<string, ActiveRecInfo>>({});
   const [loading, setLoading] = useState(true);
   const [platformCode, setPlatformCode] = useState("douyin");
   const [roomUrl, setRoomUrl] = useState("");
@@ -86,6 +99,10 @@ export default function LiveRoomsPage() {
   const [error, setError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<LiveRoom | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [editIntervalTarget, setEditIntervalTarget] = useState<LiveRoom | null>(null);
+  const [editIntervalValue, setEditIntervalValue] = useState("");
+  const [editIntervalError, setEditIntervalError] = useState<string | null>(null);
+  const [savingInterval, setSavingInterval] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [busyRoomId, setBusyRoomId] = useState<string | null>(null);
   const [checkingRoomId, setCheckingRoomId] = useState<string | null>(null);
@@ -132,14 +149,21 @@ export default function LiveRoomsPage() {
         initializedAddFormRef.current = true;
         if (list.length === 0) setShowAddForm(true);
       }
-      const map: Record<string, string> = {};
+      const map: Record<string, ActiveRecInfo> = {};
       const stillActiveIds = new Set<string>();
       for (const rec of activeRes.data || []) {
         if (rec.status === "pending" || rec.status === "running" || rec.status === "queued" || rec.status === "retrying") {
           stillActiveIds.add(rec.id);
-          if (!stoppedSessionIdsRef.current.has(rec.id)) {
-            map[rec.live_room_id] = rec.id;
+          const stage =
+            rec.stage === "finalizing" || rec.stage === "stopping"
+              ? rec.stage
+              : stoppedSessionIdsRef.current.has(rec.id)
+              ? "stopping"
+              : rec.stage;
+          if (rec.stage === "finalizing") {
+            stoppedSessionIdsRef.current.delete(rec.id);
           }
+          map[rec.live_room_id] = { id: rec.id, stage };
         }
       }
       for (const rec of failedRes.data || []) {
@@ -216,6 +240,61 @@ export default function LiveRoomsPage() {
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, []);
+
+  useEffect(() => {
+    if (!editIntervalTarget) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !savingInterval) {
+        setEditIntervalTarget(null);
+        setEditIntervalError(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [editIntervalTarget, savingInterval]);
+
+  const openEditInterval = (room: LiveRoom) => {
+    setEditIntervalTarget(room);
+    setEditIntervalValue(String(room.check_interval_seconds || 60));
+    setEditIntervalError(null);
+  };
+
+  const saveEditInterval = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editIntervalTarget || savingInterval) return;
+    const parsed = parseInt(editIntervalValue.trim(), 10);
+    if (!Number.isFinite(parsed) || parsed < 15 || parsed > 86400) {
+      setEditIntervalError(t("请输入 15 到 86400 之间的秒数。", "Please enter a value between 15 and 86400 seconds."));
+      return;
+    }
+    setSavingInterval(true);
+    setEditIntervalError(null);
+    try {
+      await apiFetch(`/api/v1/live/rooms/${editIntervalTarget.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ check_interval_seconds: parsed }),
+      });
+      const targetId = editIntervalTarget.id;
+      const targetName = editIntervalTarget.streamer_name || editIntervalTarget.room_id;
+      setRooms((prev) =>
+        prev.map((item) => (item.id === targetId ? { ...item, check_interval_seconds: parsed } : item))
+      );
+      setEditIntervalTarget(null);
+      toast.success(
+        t(`已将「${targetName}」检测间隔修改为每 ${parsed} 秒`, `Updated check interval for ${targetName} to ${parsed}s`)
+      );
+      void load(true);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t("修改检测间隔失败", "Failed to update check interval"));
+    } finally {
+      setSavingInterval(false);
+    }
+  };
 
   const handleRoomUrlChange = (val: string) => {
     setRoomUrl(val);
@@ -418,7 +497,7 @@ export default function LiveRoomsPage() {
       });
       if (res.data?.id) {
         startedSessionIdsRef.current.add(res.data.id);
-        setActiveRecMap((prev) => ({ ...prev, [id]: res.data.id }));
+        setActiveRecMap((prev) => ({ ...prev, [id]: { id: res.data.id, stage: "recording" } }));
       }
       toast.info(t("已提交录制请求，正在连接直播流…", "Recording requested, connecting to stream…"));
       setBoostPollUntil(Date.now() + 20000);
@@ -434,14 +513,21 @@ export default function LiveRoomsPage() {
     if (busyRoomId === room.id) return;
     setBusyRoomId(room.id);
     try {
-      await apiFetch(`/api/v1/recordings/${sessionId}/stop`, { method: "POST" });
-      stoppedSessionIdsRef.current.add(sessionId);
+      const stopRes = await apiFetch<{ stopped?: string; stage?: string }>(`/api/v1/recordings/${sessionId}/stop`, { method: "POST" });
       startedSessionIdsRef.current.delete(sessionId);
-      setActiveRecMap((prev) => {
-        const next = { ...prev };
-        delete next[room.id];
-        return next;
-      });
+      if (stopRes.data?.stage === "cancelled") {
+        setActiveRecMap((prev) => {
+          const next = { ...prev };
+          delete next[room.id];
+          return next;
+        });
+      } else {
+        const nextStage = stopRes.data?.stage === "finalizing" ? "finalizing" : "stopping";
+        if (nextStage === "stopping") {
+          stoppedSessionIdsRef.current.add(sessionId);
+        }
+        setActiveRecMap((prev) => ({ ...prev, [room.id]: { id: sessionId, stage: nextStage } }));
+      }
       if (room.monitor_enabled || room.auto_record) {
         await apiFetch(`/api/v1/live/rooms/${room.id}`, {
           method: "PATCH",
@@ -504,7 +590,7 @@ export default function LiveRoomsPage() {
     let monitored = 0;
     let offlineErr = 0;
     for (const r of rooms) {
-      if (activeRecMap[r.id]) recording++;
+      if (isCapturingRec(activeRecMap[r.id])) recording++;
       if (r.live_status === "live") live++;
       if (r.monitor_enabled) monitored++;
       if (r.live_status === "offline" || r.live_status === "check_failed") offlineErr++;
@@ -737,13 +823,15 @@ export default function LiveRoomsPage() {
       ) : viewMode === "grid" ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {filteredRooms.map((r) => {
-            const recId = activeRecMap[r.id];
+            const activeRec = activeRecMap[r.id];
+            const capturing = isCapturingRec(activeRec);
             return (
               <Card
                 key={r.id}
                 className={cn(
                   "flex flex-col justify-between hover:border-fg-muted/50",
-                  recId && "border-status-danger-border"
+                  capturing && "border-status-danger-border",
+                  activeRec?.stage === "finalizing" && "border-status-info-border"
                 )}
               >
                 <CardHeader className="flex-row items-start justify-between gap-2 space-y-0 py-3">
@@ -756,11 +844,18 @@ export default function LiveRoomsPage() {
                       avatarProxyPath={r.avatar_url ? `/api/v1/live/rooms/${encodeURIComponent(r.id)}/avatar` : undefined}
                       subtitle={`${platformLabel(r.platform_code)} · ${t(`每 ${r.check_interval_seconds} 秒`, `every ${r.check_interval_seconds}s`)}`}
                       variant="header"
-                      statusDot={recId ? "recording" : r.live_status === "live" ? "live" : "none"}
+                      statusDot={capturing ? "recording" : r.live_status === "live" ? "live" : "none"}
                     />
                   </div>
                   <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
-                    {recId && <StatusBadge status="recording" label={t("录制中", "REC")} />}
+                    {activeRec &&
+                      (activeRec.stage === "finalizing" ? (
+                        <StatusBadge status="finalizing" label={t("合并中", "Merging")} />
+                      ) : activeRec.stage === "stopping" ? (
+                        <StatusBadge status="stopping" label={t("停止中", "Stopping")} />
+                      ) : (
+                        <StatusBadge status="recording" label={t("录制中", "REC")} />
+                      ))}
                     <StatusBadge status={r.live_status} />
                   </div>
                 </CardHeader>
@@ -790,9 +885,20 @@ export default function LiveRoomsPage() {
                         </a>
                       )}
                     </div>
-                    <div className="text-[11px] text-fg-muted tabular-nums">
-                      {t("上次检测：", "Last check: ")}
-                      {formatDateTime(r.last_checked_at)}
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-fg-muted tabular-nums">
+                      <span>
+                        {t("上次检测：", "Last check: ")}
+                        {formatDateTime(r.last_checked_at)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => openEditInterval(r)}
+                        className="inline-flex items-center gap-1 rounded-md border border-border-default bg-bg-secondary px-1.5 py-0.5 text-[11px] text-fg-secondary hover:border-fg-muted/50 hover:text-fg-primary transition-colors shrink-0"
+                        title={t("修改检测间隔", "Edit check interval")}
+                      >
+                        {t(`每 ${r.check_interval_seconds} 秒`, `${r.check_interval_seconds}s`)}
+                        <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
+                      </button>
                     </div>
                     {checkFeedback[r.id] ? (
                       <div
@@ -837,10 +943,16 @@ export default function LiveRoomsPage() {
                         <Radio className={`h-3.5 w-3.5 ${checkingRoomId === r.id ? "animate-pulse" : ""}`} aria-hidden="true" />
                         {checkingRoomId === r.id ? t("检测中", "Checking") : t("检测", "Check")}
                       </Button>
-                      {recId ? (
-                        <Button variant="danger" size="sm" disabled={busyRoomId === r.id} onClick={() => stopRec(r, recId)}>
-                          <Square className="h-3.5 w-3.5" aria-hidden="true" /> {t("停止", "Stop")}
-                        </Button>
+                      {activeRec ? (
+                        activeRec.stage === "finalizing" || activeRec.stage === "stopping" ? (
+                          <Button variant="outline" size="sm" disabled>
+                            {activeRec.stage === "finalizing" ? t("合并中", "Merging") : t("停止中", "Stopping")}
+                          </Button>
+                        ) : (
+                          <Button variant="danger" size="sm" disabled={busyRoomId === r.id} onClick={() => stopRec(r, activeRec.id)}>
+                            <Square className="h-3.5 w-3.5" aria-hidden="true" /> {t("停止", "Stop")}
+                          </Button>
+                        )
                       ) : (
                         <Button variant="outline" size="sm" disabled={busyRoomId === r.id} onClick={() => startRec(r.id)}>
                           <Video className="h-3.5 w-3.5" aria-hidden="true" /> {t("录制", "Record")}
@@ -872,7 +984,7 @@ export default function LiveRoomsPage() {
                         avatarProxyPath={r.avatar_url ? `/api/v1/live/rooms/${encodeURIComponent(r.id)}/avatar` : undefined}
                         variant="header"
                         size="sm"
-                        statusDot={activeRecMap[r.id] ? "recording" : r.live_status === "live" ? "live" : "none"}
+                        statusDot={isCapturingRec(activeRecMap[r.id]) ? "recording" : r.live_status === "live" ? "live" : "none"}
                       />
                       <div className="flex items-center gap-1 text-xs text-fg-muted mt-1.5">
                         <span className="truncate font-mono">{r.room_url}</span>
@@ -887,15 +999,32 @@ export default function LiveRoomsPage() {
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {activeRecMap[r.id] && <StatusBadge status="recording" label={t("录制中", "REC")} />}
+                      {activeRecMap[r.id] &&
+                        (activeRecMap[r.id].stage === "finalizing" ? (
+                          <StatusBadge status="finalizing" label={t("合并中", "Merging")} />
+                        ) : activeRecMap[r.id].stage === "stopping" ? (
+                          <StatusBadge status="stopping" label={t("停止中", "Stopping")} />
+                        ) : (
+                          <StatusBadge status="recording" label={t("录制中", "REC")} />
+                        ))}
                       <StatusBadge status={r.live_status} />
                     </div>
                   </div>
-                  <div className="flex items-center justify-between text-xs text-fg-muted tabular-nums">
-                    <span>
-                      {platformLabel(r.platform_code)} · {t(`每 ${r.check_interval_seconds} 秒`, `every ${r.check_interval_seconds}s`)}
-                    </span>
-                    <span>{formatDateTime(r.last_checked_at)}</span>
+                  <div className="flex items-center justify-between gap-2 text-xs text-fg-muted tabular-nums">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="truncate">{platformLabel(r.platform_code)}</span>
+                      <span aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        onClick={() => openEditInterval(r)}
+                        className="inline-flex items-center gap-1 rounded-md border border-border-default bg-bg-secondary px-2 py-0.5 text-xs text-fg-secondary hover:border-fg-muted/50 hover:text-fg-primary active:bg-bg-subtle transition-colors shrink-0"
+                        aria-label={t(`修改「${r.streamer_name || r.room_id}」检测间隔`, `Edit check interval for ${r.streamer_name || r.room_id}`)}
+                      >
+                        {t(`每 ${r.check_interval_seconds} 秒`, `every ${r.check_interval_seconds}s`)}
+                        <Pencil className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <span className="shrink-0">{formatDateTime(r.last_checked_at)}</span>
                   </div>
                   {checkFeedback[r.id] ? (
                     <div
@@ -933,9 +1062,15 @@ export default function LiveRoomsPage() {
                       {checkingRoomId === r.id ? t("检测中", "Checking") : t("检测", "Check")}
                     </Button>
                     {activeRecMap[r.id] ? (
-                      <Button variant="danger" size="sm" disabled={busyRoomId === r.id} onClick={() => stopRec(r, activeRecMap[r.id])}>
-                        <Square className="h-3.5 w-3.5" aria-hidden="true" /> {t("停止", "Stop")}
-                      </Button>
+                      activeRecMap[r.id].stage === "finalizing" || activeRecMap[r.id].stage === "stopping" ? (
+                        <Button variant="outline" size="sm" disabled>
+                          {activeRecMap[r.id].stage === "finalizing" ? t("合并中", "Merging") : t("停止中", "Stopping")}
+                        </Button>
+                      ) : (
+                        <Button variant="danger" size="sm" disabled={busyRoomId === r.id} onClick={() => stopRec(r, activeRecMap[r.id].id)}>
+                          <Square className="h-3.5 w-3.5" aria-hidden="true" /> {t("停止", "Stop")}
+                        </Button>
+                      )
                     ) : (
                       <Button variant="outline" size="sm" disabled={busyRoomId === r.id} onClick={() => startRec(r.id)}>
                         <Video className="h-3.5 w-3.5" aria-hidden="true" /> {t("录制", "Record")}
@@ -972,7 +1107,7 @@ export default function LiveRoomsPage() {
                           avatarProxyPath={r.avatar_url ? `/api/v1/live/rooms/${encodeURIComponent(r.id)}/avatar` : undefined}
                           variant="header"
                           size="sm"
-                          statusDot={activeRecMap[r.id] ? "recording" : r.live_status === "live" ? "live" : "none"}
+                          statusDot={isCapturingRec(activeRecMap[r.id]) ? "recording" : r.live_status === "live" ? "live" : "none"}
                         />
                         <div className="flex items-center gap-1 text-xs text-fg-muted max-w-xs mt-1 pl-9">
                           <span className="truncate font-mono">{r.room_url}</span>
@@ -999,11 +1134,26 @@ export default function LiveRoomsPage() {
                       </td>
                       <td className="py-2.5 px-4 text-xs text-fg-secondary">
                         <div>{platformLabel(r.platform_code)}</div>
-                        <div className="text-[11px] text-fg-muted tabular-nums">{t(`每 ${r.check_interval_seconds}s`, `${r.check_interval_seconds}s`)}</div>
+                        <button
+                          type="button"
+                          onClick={() => openEditInterval(r)}
+                          className="mt-1 inline-flex items-center gap-1 rounded border border-border-default bg-bg-secondary px-1.5 py-0.5 text-[11px] text-fg-muted hover:border-fg-muted/50 hover:text-fg-primary tabular-nums transition-colors"
+                          title={t("点击修改检测间隔", "Click to edit check interval")}
+                        >
+                          {t(`每 ${r.check_interval_seconds}s`, `${r.check_interval_seconds}s`)}
+                          <Pencil className="h-2.5 w-2.5" aria-hidden="true" />
+                        </button>
                       </td>
                       <td className="py-2.5 px-4">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {activeRecMap[r.id] && <StatusBadge status="recording" label={t("录制中", "REC")} />}
+                          {activeRecMap[r.id] &&
+                            (activeRecMap[r.id].stage === "finalizing" ? (
+                              <StatusBadge status="finalizing" label={t("合并中", "Merging")} />
+                            ) : activeRecMap[r.id].stage === "stopping" ? (
+                              <StatusBadge status="stopping" label={t("停止中", "Stopping")} />
+                            ) : (
+                              <StatusBadge status="recording" label={t("录制中", "REC")} />
+                            ))}
                           <StatusBadge status={r.live_status} />
                         </div>
                         {checkFeedback[r.id] ? (
@@ -1053,9 +1203,15 @@ export default function LiveRoomsPage() {
                           {checkingRoomId === r.id ? t("检测中", "Checking") : ""}
                         </Button>
                         {activeRecMap[r.id] ? (
-                          <Button variant="danger" size="sm" disabled={busyRoomId === r.id} onClick={() => stopRec(r, activeRecMap[r.id])}>
-                            <Square className="h-3.5 w-3.5" aria-hidden="true" /> {t("停止", "Stop")}
-                          </Button>
+                          activeRecMap[r.id].stage === "finalizing" || activeRecMap[r.id].stage === "stopping" ? (
+                            <Button variant="outline" size="sm" disabled>
+                              {activeRecMap[r.id].stage === "finalizing" ? t("合并中", "Merging") : t("停止中", "Stopping")}
+                            </Button>
+                          ) : (
+                            <Button variant="danger" size="sm" disabled={busyRoomId === r.id} onClick={() => stopRec(r, activeRecMap[r.id].id)}>
+                              <Square className="h-3.5 w-3.5" aria-hidden="true" /> {t("停止", "Stop")}
+                            </Button>
+                          )
                         ) : (
                           <Button variant="outline" size="sm" disabled={busyRoomId === r.id} onClick={() => startRec(r.id)}>
                             <Video className="h-3.5 w-3.5" aria-hidden="true" /> {t("录制", "Record")}
@@ -1079,6 +1235,111 @@ export default function LiveRoomsPage() {
             </div>
           </CardContent>
         </Card>
+      )}
+
+      {editIntervalTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-interval-dialog-title"
+        >
+          <div
+            className="fixed inset-0 bg-black/45 backdrop-blur-[2px] transition-opacity duration-200"
+            onClick={() => {
+              if (!savingInterval) {
+                setEditIntervalTarget(null);
+                setEditIntervalError(null);
+              }
+            }}
+          />
+          <form
+            onSubmit={saveEditInterval}
+            className="relative z-10 w-full max-w-md rounded-xl border border-border-default bg-bg-elevated p-5 shadow-modal pb-safe animate-modal-enter space-y-4"
+          >
+            <div>
+              <h2 id="edit-interval-dialog-title" className="text-base font-semibold text-fg-primary">
+                {t("修改检测间隔", "Edit Check Interval")}
+              </h2>
+              <p className="mt-1 text-xs text-fg-muted truncate">
+                {editIntervalTarget.streamer_name || editIntervalTarget.room_id} · {platformLabel(editIntervalTarget.platform_code)}
+              </p>
+            </div>
+
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap gap-1.5">
+                {INTERVAL_PRESETS.map((sec) => {
+                  const selected = editIntervalValue.trim() === String(sec);
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => {
+                        setEditIntervalValue(String(sec));
+                        setEditIntervalError(null);
+                      }}
+                      className={cn(
+                        "rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors",
+                        selected
+                          ? "border-action-primary bg-action-primary text-action-primary-fg"
+                          : "border-border-default bg-bg-secondary text-fg-secondary hover:border-fg-muted/50 hover:text-fg-primary"
+                      )}
+                    >
+                      {t(`${sec} 秒`, `${sec}s`)}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="relative">
+                <Input
+                  aria-label={t("检测间隔（秒）", "Check interval in seconds")}
+                  type="text"
+                  inputMode="numeric"
+                  className="pr-10 tabular-nums"
+                  placeholder={t("输入秒数（15–86400）", "Enter seconds (15–86400)")}
+                  value={editIntervalValue}
+                  onChange={(e) => {
+                    setEditIntervalValue(e.target.value.replace(/[^0-9]/g, ""));
+                    setEditIntervalError(null);
+                  }}
+                  autoFocus
+                />
+                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-fg-muted">
+                  {t("秒", "s")}
+                </span>
+              </div>
+
+              {editIntervalError ? (
+                <p className="text-xs text-status-danger">{editIntervalError}</p>
+              ) : (
+                <p className="text-xs text-fg-muted">
+                  {t(
+                    "支持 15–86400 秒；快手直播间建议设置 120 秒以上以降低风控概率。",
+                    "Supports 15–86400s. For Kuaishou, 120s+ is recommended to reduce rate limits."
+                  )}
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={savingInterval}
+                onClick={() => {
+                  setEditIntervalTarget(null);
+                  setEditIntervalError(null);
+                }}
+              >
+                {t("取消", "Cancel")}
+              </Button>
+              <Button type="submit" variant="primary" disabled={savingInterval || !editIntervalValue.trim()}>
+                {savingInterval ? t("保存中…", "Saving…") : t("保存", "Save")}
+              </Button>
+            </div>
+          </form>
+        </div>
       )}
 
       <ConfirmDialog

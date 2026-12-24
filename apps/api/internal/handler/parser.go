@@ -651,6 +651,39 @@ func extFromContentType(ct, fallback string) string {
 	return fallback
 }
 
+// directFirstReferer reports whether a platform's direct media URL may be
+// handed to the client (e.g. an iOS Shortcut) for direct download from the
+// platform CDN instead of proxying through this server, and the Referer the
+// client must send ("" = none). Only platforms verified on 2026-12-22 from
+// a different IP with no cookie are listed: douyin/kuaishou/pipixia direct
+// URLs download as-is; weibo requires a Referer. Bilibili/YouTube are
+// excluded on purpose: their direct URL is video-only or low-res and the
+// proxy path remuxes audio in. Callers must still fall back to the proxy
+// URL when a direct download fails.
+func directFirstReferer(platformCode string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(platformCode)) {
+	case "douyin", "kuaishou", "pipixia":
+		return "", true
+	case "weibo":
+		return "https://weibo.com/", true
+	}
+	return "", false
+}
+
+// isDirectFirstURL rejects URLs a phone cannot usefully download as a file:
+// non-HTTP(S) schemes and HLS playlists (the proxy remuxes those to MP4).
+func isDirectFirstURL(raw string) bool {
+	u := strings.TrimSpace(raw)
+	if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
+		return false
+	}
+	path := u
+	if i := strings.IndexAny(path, "?#"); i >= 0 {
+		path = path[:i]
+	}
+	return !strings.HasSuffix(strings.ToLower(path), ".m3u8")
+}
+
 func applyPlatformHeaders(req *http.Request, platformCode string) {
 	ua := "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 	switch strings.ToLower(strings.TrimSpace(platformCode)) {
@@ -1694,6 +1727,26 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 	}
 	explicitSaveTo := rawSaveTo != ""
 	effectiveDeleteLocal := req.DeleteLocal
+	effectiveTargetDir := req.TargetDir
+	effectivePrefix := req.Prefix
+	// A save destination bound to the API key at creation time wins over
+	// anything the request asks for, so a leaked Shortcuts key can only
+	// ever save where its owner pinned it. Parse-only keys without a
+	// binding cannot choose a destination in the request at all; they
+	// fall back to the owner's global auto-save setting below.
+	if boundSaveTo, boundSaveDir := middleware.APIKeySaveBindingFromContext(r.Context()); boundSaveTo != "" {
+		rawSaveTo = boundSaveTo
+		explicitSaveTo = false
+		effectiveTargetDir = boundSaveDir
+		effectivePrefix = boundSaveDir
+		effectiveDeleteLocal = nil
+	} else if middleware.IsParseOnlyKey(r.Context()) {
+		rawSaveTo = ""
+		explicitSaveTo = false
+		effectiveTargetDir = ""
+		effectivePrefix = ""
+		effectiveDeleteLocal = nil
+	}
 	if !explicitSaveTo {
 		// Fall back to user's saved "快捷指令自动保存位置" setting in user_settings.preferences
 		// so existing Apple Shortcuts auto-save without needing any JSON modifications.
@@ -1701,8 +1754,13 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 		if err := s.DB.Pool.QueryRow(r.Context(), `SELECT preferences FROM user_settings WHERE user_id = $1::uuid`, uid).Scan(&rawPrefs); err == nil && len(rawPrefs) > 0 {
 			var prefs map[string]any
 			if json.Unmarshal(rawPrefs, &prefs) == nil {
-				if v, ok := prefs["shortcut_save_to"].(string); ok {
-					rawSaveTo = strings.TrimSpace(v)
+				// Only fill from the global setting when neither the
+				// request nor a per-key binding chose a destination
+				// (a bound "none" must stay phone-only).
+				if rawSaveTo == "" {
+					if v, ok := prefs["shortcut_save_to"].(string); ok {
+						rawSaveTo = strings.TrimSpace(v)
+					}
 				}
 				if effectiveDeleteLocal == nil {
 					if delVal, ok := prefs["shortcut_delete_local"].(bool); ok {
@@ -1720,8 +1778,8 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 		var errMsg string
 		saveResolvedTarget, saveCleanDir, saveCleanPrefix, saveDeleteLocal, stCode, errMsg = s.resolveAndValidateSaveTarget(r.Context(), uid, parseSaveOptions{
 			StorageTarget: normSave,
-			TargetDir:     req.TargetDir,
-			Prefix:        req.Prefix,
+			TargetDir:     effectiveTargetDir,
+			Prefix:        effectivePrefix,
 			DeleteLocal:   effectiveDeleteLocal,
 			LivePhotoMode: livePhotoMode,
 		})
@@ -1934,9 +1992,11 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 	// works even when the client (e.g. an iOS Shortcut) sends a stale/wrong
 	// X-API-Key header or no header at all on the second request.
 	ticketSuffix := ""
-	if !middleware.CanRead(r.Context()) {
+	if !middleware.CanRead(r.Context()) && !middleware.HasParseScope(r.Context()) {
 		// Write-only API key: return URLs without a media ticket; the
-		// download step itself requires read scope.
+		// download step itself requires read scope. Parse-only keys do
+		// get the ticket: it is bound to this one parse result, which is
+		// exactly what the Shortcut download step needs.
 	} else if ticket, _, err := s.signStreamTicket(uid, middleware.RoleFromContext(r.Context()), "media", taskID); err != nil {
 		s.Logger.Error("failed to sign media ticket for sync parse", "error", err)
 	} else {
@@ -1945,6 +2005,24 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 
 	downloadURLs := make([]string, 0)
 	directURLs := make([]string, 0)
+	// Direct-first download plan for Shortcuts: preferredURLs[i] is the
+	// platform direct URL when that platform is verified direct-safe,
+	// otherwise the proxy URL; fallbackURLs[i] is always the proxy URL to
+	// retry when a direct download fails. Both align with downloadURLs.
+	preferredURLs := make([]string, 0)
+	fallbackURLs := make([]string, 0)
+	directReferer, directPlatform := directFirstReferer(parsed.PlatformCode)
+	directCount := 0
+	addDownload := func(proxyURL, directURL string, directOK bool) {
+		downloadURLs = append(downloadURLs, proxyURL)
+		fallbackURLs = append(fallbackURLs, proxyURL)
+		if directOK && directPlatform && isDirectFirstURL(directURL) {
+			preferredURLs = append(preferredURLs, strings.TrimSpace(directURL))
+			directCount++
+		} else {
+			preferredURLs = append(preferredURLs, proxyURL)
+		}
+	}
 	imageURLs := make([]string, 0)
 	liveVideoURLs := make([]string, 0)
 	livePhotoURLs := make([]string, 0)
@@ -1985,31 +2063,32 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 
 				switch livePhotoMode {
 				case "image":
-					downloadURLs = append(downloadURLs, imgProxy)
+					addDownload(imgProxy, directImg, true)
 					if directImg != "" {
 						directURLs = append(directURLs, directImg)
 					}
 				case "livp":
-					downloadURLs = append(downloadURLs, livpProxy)
+					addDownload(livpProxy, directVid, false) // server-built file
 					directURLs = append(directURLs, directVid)
 				case "motion":
-					downloadURLs = append(downloadURLs, motionProxy)
+					addDownload(motionProxy, directVid, false) // server-built file
 					directURLs = append(directURLs, directVid)
 				case "mov":
-					downloadURLs = append(downloadURLs, movProxy)
+					addDownload(movProxy, directVid, false) // server-built file
 					directURLs = append(directURLs, directVid)
 				case "both":
-					downloadURLs = append(downloadURLs, imgProxy, vidProxy)
+					addDownload(imgProxy, directImg, true)
+					addDownload(vidProxy, directVid, true)
 					if directImg != "" {
 						directURLs = append(directURLs, directImg)
 					}
 					directURLs = append(directURLs, directVid)
 				default: // "video"
-					downloadURLs = append(downloadURLs, vidProxy)
+					addDownload(vidProxy, directVid, true)
 					directURLs = append(directURLs, directVid)
 				}
 			} else {
-				downloadURLs = append(downloadURLs, imgProxy)
+				addDownload(imgProxy, directImg, true)
 				if directImg != "" {
 					directURLs = append(directURLs, directImg)
 				}
@@ -2021,7 +2100,14 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if parsed.RawSummary != nil {
 		if pu, ok := parsed.RawSummary["play_url"].(string); ok && strings.TrimSpace(pu) != "" {
-			downloadURLs = append(downloadURLs, fmt.Sprintf("%s/api/v1/parser/tasks/%s/media?download=1%s", baseURL, taskID, ticketSuffix))
+			proxyURL := fmt.Sprintf("%s/api/v1/parser/tasks/%s/media?download=1%s", baseURL, taskID, ticketSuffix)
+			// Direct only for a single self-contained file: DASH results
+			// (needs_mux / separate audio) must go through the proxy remux.
+			needsMux, _ := parsed.RawSummary["needs_mux"].(bool)
+			audioURL, _ := parsed.RawSummary["audio_url"].(string)
+			muxVideoURL, _ := parsed.RawSummary["mux_video_url"].(string)
+			directOK := !needsMux && strings.TrimSpace(audioURL) == "" && strings.TrimSpace(muxVideoURL) == ""
+			addDownload(proxyURL, pu, directOK)
 			directURLs = append(directURLs, strings.TrimSpace(pu))
 		}
 	}
@@ -2031,31 +2117,46 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	downloadMode := "proxy"
+	if directCount == len(preferredURLs) && directCount > 0 {
+		downloadMode = "direct"
+	} else if directCount > 0 {
+		downloadMode = "mixed"
+	}
+	downloadHeaders := map[string]string{}
+	if directCount > 0 && directReferer != "" {
+		downloadHeaders["Referer"] = directReferer
+	}
+
 	resolution := strings.TrimSpace(parsed.Resolution)
 	if resolution == "" && len(parsed.Items) > 0 && parsed.Items[0].Width > 0 && parsed.Items[0].Height > 0 {
 		resolution = fmt.Sprintf("%dx%d", parsed.Items[0].Width, parsed.Items[0].Height)
 	}
 
 	respData := map[string]any{
-		"task_id":           taskID,
-		"media_kind":        detectedKind,
-		"platform_code":     parsed.PlatformCode,
-		"title":             parsed.Title,
-		"author":            parsed.Author,
-		"author_url":        parsed.AuthorURL,
-		"author_avatar":     parsed.AuthorAvatar,
-		"resolution":        resolution,
-		"item_count":        len(downloadURLs),
-		"has_live_photos":   livePhotoCount > 0,
-		"live_photo_count":  livePhotoCount,
-		"download_urls":     downloadURLs,
-		"direct_urls":       directURLs,
-		"image_urls":        imageURLs,
-		"live_video_urls":   liveVideoURLs,
-		"live_photo_urls":   livePhotoURLs,
-		"motion_photo_urls": motionPhotoURLs,
-		"items":             structuredItems,
-		"zip_url":           zipURL,
+		"task_id":                 taskID,
+		"media_kind":              detectedKind,
+		"platform_code":           parsed.PlatformCode,
+		"title":                   parsed.Title,
+		"author":                  parsed.Author,
+		"author_url":              parsed.AuthorURL,
+		"author_avatar":           parsed.AuthorAvatar,
+		"resolution":              resolution,
+		"item_count":              len(downloadURLs),
+		"has_live_photos":         livePhotoCount > 0,
+		"live_photo_count":        livePhotoCount,
+		"download_urls":           downloadURLs,
+		"direct_urls":             directURLs,
+		"preferred_download_urls": preferredURLs,
+		"fallback_download_urls":  fallbackURLs,
+		"download_mode":           downloadMode,
+		"download_headers":        downloadHeaders,
+		"image_urls":              imageURLs,
+		"live_video_urls":         liveVideoURLs,
+		"live_photo_urls":         livePhotoURLs,
+		"motion_photo_urls":       motionPhotoURLs,
+		"items":                   structuredItems,
+		"zip_url":                 zipURL,
 	}
 	if saveResolvedTarget != "" {
 		respData["storage_target"] = saveResolvedTarget

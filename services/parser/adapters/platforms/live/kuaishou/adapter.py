@@ -53,17 +53,26 @@ LIVE_AUTH_COOKIE_KEYS = {
 # live_monitor -> auto_record double-fetches and concurrent room bursts from triggering Kuaishou WAF.
 _KS_FETCH_LOCK = threading.Lock()
 _KS_LAST_FETCH_TS = 0.0
-_KS_RATE_LIMIT_UNTIL = 0.0
-_KS_RATE_LIMIT_ERROR: Optional[str] = None
-_KS_RATE_LIMIT_COOKIE_SIG: Optional[str] = None
+# Round-robin cursor across authenticated cookies so multi-account pools spread
+# traffic evenly instead of burning one account to rate-limit before rotating.
+_KS_RR_CURSOR = 0
+# Per-cookie (cookie signature -> cooldown-until timestamp) WAF cooldowns, so
+# one rate-limited account never poisons the whole pool. Keyed by the hash of
+# that account's live cookies; "anon" means the cookieless Chrome session.
+_KS_COOLDOWN_BY_COOKIE: "Dict[str, float]" = {}
+# How long a single authenticated cookie stays benched after "请求过快".
+_KS_COOKIE_COOLDOWN_SECONDS = 600.0
+# How long a single cookie stays benched after triggering slider captcha (400002)
+# so monitor polls stop hammering an account that needs manual verification.
+_KS_CAPTCHA_COOLDOWN_SECONDS = 900.0
+# Per-cookie block set when *that* account triggers slider captcha (400002).
+_KS_COOKIE_CAPTCHA_UNTIL: "Dict[str, float]" = {}
+# Legacy IP-level block for the anonymous session (when no usable cookie at all).
+_KS_ANON_BLOCKED_UNTIL = 0.0
+_KS_ANON_BLOCKED_TTL = 1800.0
 _KS_MIN_INTERVAL_SECONDS = 4.0
 _KS_ANON_RATE_LIMIT_COOLDOWN = 25.0
 _KS_AUTH_WAF_COOLDOWN = 60.0
-# How long to deprioritize the anonymous session after it gets IP-level
-# rate-limited ("请求过快", errorType type 2). The user's authenticated live
-# cookie usually keeps working, so checks should go cookie-first meanwhile.
-_KS_ANON_BLOCKED_TTL = 1800.0
-_KS_ANON_BLOCKED_UNTIL = 0.0
 # Caches are bounded LRU and keyed by cookie signature: an authenticated
 # room state (which embeds stream URLs minted for that user's cookie) must
 # never be served to another user, and neither cache may grow without limit.
@@ -102,6 +111,28 @@ def _extract_url(raw: str) -> str:
     if m:
         return m.group(0).rstrip(".,;!?，。；！？)")
     return (raw or "").strip()
+
+
+def _ks_room_missing(item: Dict[str, Any]) -> bool:
+    """True when live.kuaishou.com reports errorType 22 with no author identity.
+
+    A real streamer page always carries a populated ``author`` block (name/id)
+    even when offline (errorType is null or 22 with author data). When the
+    /u/<id> target does not exist — a numeric app UID pasted instead of the
+    streamer's principal ID / share link, or a deleted account — Kuaishou
+    returns errorType 22 together with an empty author block. Without this
+    distinction such rooms are silently reported "offline" forever and the
+    user never learns the ID is wrong.
+    """
+    if not isinstance(item, dict) or item.get("isLiving"):
+        return False
+    err = item.get("errorType")
+    if not isinstance(err, dict) or err.get("type") != 22:
+        return False
+    author = item.get("author")
+    if not isinstance(author, dict):
+        return True
+    return not (str(author.get("name") or "").strip() or str(author.get("id") or "").strip())
 
 
 def _parse_live_cookies(cookie_file: Optional[str]) -> Tuple[Dict[str, str], bool]:
@@ -207,6 +238,9 @@ class KuaishouLiveAdapter(BasePlatformAdapter):
     version = "1.1.0"
     domains = ["live.kuaishou.com", "kuaishou.com", "v.kuaishou.com", "c.kuaishou.com"]
     capabilities = {"live_status": True, "live_record": True, "cookie_recommended": True}
+    # Rotate through every user-supplied live cookie when one account is
+    # rate-limited ("请求过快") instead of burning a single session.
+    cookie_pool: bool = True
 
     def _resolve_principal_id(
         self, client: httpx.Client, url: str, cookie_sig: str = "anon"
@@ -247,23 +281,58 @@ class KuaishouLiveAdapter(BasePlatformAdapter):
                 return pid
         return None
 
+    def _cookie_cooldown_until(self, cookie_sig: str, now: float) -> float:
+        """Return the cooldown-until timestamp for a single cookie signature (including captcha & anon blocks)."""
+        until = max(
+            _KS_COOLDOWN_BY_COOKIE.get(cookie_sig, 0.0),
+            _KS_COOKIE_CAPTCHA_UNTIL.get(cookie_sig, 0.0),
+        )
+        if cookie_sig == "anon":
+            until = max(until, _KS_ANON_BLOCKED_UNTIL)
+        return until
+
+    def _mark_cookie_cooldown(self, cookie_sig: str, seconds: float) -> None:
+        """Bench a single cookie so later checks skip it until it cools down."""
+        global _KS_ANON_BLOCKED_UNTIL
+        now = time.monotonic()
+        until = now + seconds
+        _KS_COOLDOWN_BY_COOKIE[cookie_sig] = max(_KS_COOLDOWN_BY_COOKIE.get(cookie_sig, 0.0), until)
+        if cookie_sig == "anon":
+            _KS_ANON_BLOCKED_UNTIL = max(_KS_ANON_BLOCKED_UNTIL, until)
+        # Keep the dicts from growing without bound.
+        stale = [k for k, v in _KS_COOLDOWN_BY_COOKIE.items() if v <= now]
+        for k in stale:
+            _KS_COOLDOWN_BY_COOKIE.pop(k, None)
+        stale_cap = [k for k, v in _KS_COOKIE_CAPTCHA_UNTIL.items() if v <= now]
+        for k in stale_cap:
+            _KS_COOKIE_CAPTCHA_UNTIL.pop(k, None)
+
     def _fetch_live_state(
         self,
         principal_id: str,
         headers: Dict[str, str],
-        cookie_candidates: List[Dict[str, str]],
-        has_live_auth: bool = False,
-        cookie_sig: str = "",
+        cookie_candidates: List[Tuple[str, Dict[str, str], bool]],
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        """Fetch live.kuaishou.com room __INITIAL_STATE__ with single-flight caching, pacing, and WAF cooldown."""
-        global _KS_LAST_FETCH_TS, _KS_RATE_LIMIT_UNTIL, _KS_RATE_LIMIT_ERROR, _KS_RATE_LIMIT_COOKIE_SIG
-        global _KS_ANON_BLOCKED_UNTIL
+        """Fetch live.kuaishou.com room __INITIAL_STATE__ with single-flight pacing,
+        round-robin distribution across authenticated cookies, and per-cookie WAF cooldown.
 
-        state_key = (cookie_sig or "anon", principal_id)
-        # Fast-path cache check before acquiring lock
-        cached_state = _ks_cache_get(_KS_STATE_CACHE, state_key, _KS_STATE_CACHE_TTL)
-        if cached_state is not None:
-            return cached_state, None
+        ``cookie_candidates`` is a list of ``(cookie_sig, cookies, has_live_auth)``
+        tuples. Authenticated cookies are rotated round-robin so traffic spreads
+        evenly across the pool instead of hammering a single account; any cookie
+        that returns ``请求过快`` (errorType 2) or slider captcha (400002) is
+        benched per-signature, and the anonymous session is also subject to
+        cooldown when rate-limited so we never flood live.kuaishou.com after
+        every account is already benched.
+        """
+        global _KS_LAST_FETCH_TS, _KS_ANON_BLOCKED_UNTIL, _KS_RR_CURSOR
+
+        # Fast-path cache check per (cookie, room) before acquiring the lock.
+        now = time.monotonic()
+        for cookie_sig, _, _ in cookie_candidates:
+            state_key = (cookie_sig, principal_id)
+            cached_state = _ks_cache_get(_KS_STATE_CACHE, state_key, _KS_STATE_CACHE_TTL)
+            if cached_state is not None:
+                return cached_state, None
 
         # Single-flight lock wait is bounded by the caller's deadline: a
         # queue of room checks must not park this thread for minutes.
@@ -274,25 +343,52 @@ class KuaishouLiveAdapter(BasePlatformAdapter):
         if not acquired:
             return None, "快手直播检测排队超时，请稍后重试"
         try:
-            # Double-check cache after acquiring single-flight lock (deduplicates concurrent room checks & monitor->record)
+            # Double-check per-cookie cache after acquiring single-flight lock
+            # (deduplicates concurrent room checks & monitor->record).
             now = time.monotonic()
-            cached_state = _ks_cache_get(_KS_STATE_CACHE, state_key, _KS_STATE_CACHE_TTL)
-            if cached_state is not None:
-                return cached_state, None
+            for cookie_sig, _, _ in cookie_candidates:
+                state_key = (cookie_sig, principal_id)
+                cached_state = _ks_cache_get(_KS_STATE_CACHE, state_key, _KS_STATE_CACHE_TTL)
+                if cached_state is not None:
+                    return cached_state, None
 
-            # If the user updated their cookie, clear any previous cooldown immediately.
-            if cookie_sig != _KS_RATE_LIMIT_COOKIE_SIG:
-                _KS_RATE_LIMIT_UNTIL = 0.0
-                _KS_RATE_LIMIT_ERROR = None
-                _KS_RATE_LIMIT_COOKIE_SIG = cookie_sig
+            # Drop any candidate (authenticated OR anonymous) currently in cooldown.
+            active_auth = [
+                (sig, ck, auth)
+                for sig, ck, auth in cookie_candidates
+                if sig != "anon" and now >= self._cookie_cooldown_until(sig, now)
+            ]
+            active_anon = [
+                (sig, ck, auth)
+                for sig, ck, auth in cookie_candidates
+                if sig == "anon" and now >= self._cookie_cooldown_until(sig, now)
+            ]
+            # Round-robin across active authenticated cookies so requests spread
+            # evenly across the pool; keep anon strictly as last resort.
+            if len(active_auth) > 1:
+                offset = _KS_RR_CURSOR % len(active_auth)
+                active_auth = active_auth[offset:] + active_auth[:offset]
+            active_candidates = active_auth + active_anon
+            if not active_candidates:
+                # Every cookie (including anon) is benched; report how long until
+                # the earliest one recovers without sending another request.
+                earliest = min(
+                    (self._cookie_cooldown_until(sig, now) for sig, _, _ in cookie_candidates),
+                    default=now,
+                )
+                wait = max(0.0, earliest - now)
+                return (
+                    None,
+                    f"全部快手 Cookie 均处于限流冷却中，约 {int(wait)} 秒后自动恢复，建议将检测间隔调大至 120 秒以上",
+                )
 
-            # Avoid hammering live.kuaishou.com during an active WAF/rate-limit cooldown window.
-            if now < _KS_RATE_LIMIT_UNTIL and _KS_RATE_LIMIT_ERROR:
-                return None, _KS_RATE_LIMIT_ERROR
+            if active_auth:
+                _KS_RR_CURSOR = (_KS_RR_CURSOR + 1) % 1_000_000
 
             last_error: Optional[str] = None
-            for idx, cand_cookies in enumerate(cookie_candidates):
-                # Enforce minimum spacing between upstream live.kuaishou.com requests to avoid IP rate-limiting
+            for idx, (cookie_sig, cand_cookies, has_live_auth) in enumerate(active_candidates):
+                # Enforce minimum spacing between upstream live.kuaishou.com requests
+                # to avoid IP rate-limiting across cookie rotation.
                 wait_sec = _KS_MIN_INTERVAL_SECONDS - (time.monotonic() - _KS_LAST_FETCH_TS)
                 if wait_sec > 0:
                     remaining = deadline_remaining()
@@ -305,6 +401,8 @@ class KuaishouLiveAdapter(BasePlatformAdapter):
                     if remaining is not None and remaining <= 0:
                         return None, "快手直播检测超时，请稍后重试"
                 _KS_LAST_FETCH_TS = time.monotonic()
+
+                state_key = (cookie_sig, principal_id)
 
                 r = None
                 try:
@@ -351,53 +449,79 @@ class KuaishouLiveAdapter(BasePlatformAdapter):
                         # a streamer is currently offline (not streaming). Treat this as a clean
                         # offline state instead of a WAF error or cooldown.
                         if err_code == 22 or err_title == "错误代码22":
-                            _KS_RATE_LIMIT_UNTIL = 0.0
-                            _KS_RATE_LIMIT_ERROR = None
                             _ks_cache_put(_KS_STATE_CACHE, state_key, state, _KS_STATE_CACHE_MAX)
                             return state, None
 
                         is_captcha = err_code == 400002 or "滑块" in err_title or "验证" in err_title
-                        # If an authenticated cookie triggered slider captcha (400002), try the
-                        # remaining candidate (anonymous Chrome session) before failing.
-                        if is_captcha and idx + 1 < len(cookie_candidates):
-                            last_error = f"快手触发人机验证（{err_title}），已自动尝试匿名检测"
-                            continue
-
-                        if err_code == 2 or "过快" in err_title:
-                            last_error = f"快手请求过快（{err_title}），请将检测间隔调大至 60 秒以上"
-                            # Anonymous request hit IP-level rate limiting. If a
-                            # user-supplied cookie is available as the next candidate,
-                            # keep trying: the authenticated session usually still
-                            # works. Only short-circuit when this was the last
-                            # candidate. Remember the block so later checks go
-                            # cookie-first instead of burning the anonymous request.
-                            if not cand_cookies:
-                                _KS_ANON_BLOCKED_UNTIL = time.monotonic() + _KS_ANON_BLOCKED_TTL
-                            if idx + 1 < len(cookie_candidates):
-                                continue
-                            _KS_RATE_LIMIT_UNTIL = time.monotonic() + _KS_ANON_RATE_LIMIT_COOLDOWN
-                        elif not has_live_auth:
-                            last_error = (
-                                f"快手直播站风控限流（{err_title}）：请在浏览器登录 https://live.kuaishou.com 后导出 Cookie 并保存"
+                        # Slider captcha on one account: bench that cookie and try the rest.
+                        if is_captcha:
+                            _KS_COOKIE_CAPTCHA_UNTIL[cookie_sig] = time.monotonic() + _KS_CAPTCHA_COOLDOWN_SECONDS
+                            self._mark_cookie_cooldown(cookie_sig, _KS_CAPTCHA_COOLDOWN_SECONDS)
+                            remaining_cands = len(active_candidates) - (idx + 1)
+                            logger.warning(
+                                "kuaishou cookie %s triggered captcha (code=%s), benching %.0fs (remaining=%d)",
+                                cookie_sig[:8],
+                                err_code,
+                                _KS_CAPTCHA_COOLDOWN_SECONDS,
+                                remaining_cands,
                             )
-                            _KS_RATE_LIMIT_UNTIL = time.monotonic() + _KS_ANON_RATE_LIMIT_COOLDOWN
-                        elif is_captcha:
+                            if idx + 1 < len(active_candidates):
+                                last_error = f"快手触发人机验证（{err_title}），已自动切换到下一个 Cookie"
+                                continue
                             last_error = (
-                                f"快手触发人机验证（{err_title}）：请在浏览器打开 live.kuaishou.com 完成滑块验证后重新导出 Cookie，"
+                                f"快手触发人机验证（{err_title}）：请在浏览器打开 live.kuaishou.com 完成滑块验证，"
                                 "或检查当前服务器 IP 是否触发风控"
                             )
-                            _KS_RATE_LIMIT_UNTIL = time.monotonic() + _KS_AUTH_WAF_COOLDOWN
-                        else:
-                            last_error = (
-                                f"快手风控限流（{err_title}），请重新登录 live.kuaishou.com 导出 Cookie 或将检测间隔调大至 120 秒以上"
+                            return None, last_error
+
+                        if err_code == 2 or "过快" in err_title:
+                            # Bench THIS cookie only, keep rotating to the next account.
+                            cooldown_sec = _KS_ANON_BLOCKED_TTL if cookie_sig == "anon" else _KS_COOKIE_COOLDOWN_SECONDS
+                            self._mark_cookie_cooldown(cookie_sig, cooldown_sec)
+                            remaining_cands = len(active_candidates) - (idx + 1)
+                            logger.warning(
+                                "kuaishou cookie %s hit rate limit (code=%s), benching %.0fs (remaining=%d)",
+                                cookie_sig[:8],
+                                err_code,
+                                cooldown_sec,
+                                remaining_cands,
                             )
-                            _KS_RATE_LIMIT_UNTIL = time.monotonic() + _KS_AUTH_WAF_COOLDOWN
-                        _KS_RATE_LIMIT_ERROR = last_error
-                        _KS_RATE_LIMIT_COOKIE_SIG = cookie_sig
+                            last_error = f"快手请求过快（{err_title}），已自动切换到下一个 Cookie"
+                            if idx + 1 < len(active_candidates):
+                                continue
+                            # Last candidate also rate-limited: report earliest recovery across the pool.
+                            cur_now = time.monotonic()
+                            earliest = min(
+                                (self._cookie_cooldown_until(sig, cur_now) for sig, _, _ in cookie_candidates),
+                                default=cur_now + _KS_COOKIE_COOLDOWN_SECONDS,
+                            )
+                            wait = max(0.0, earliest - cur_now)
+                            return (
+                                None,
+                                f"快手请求过快（{err_title}），所有 Cookie 均处于限流冷却中，约 {int(wait)} 秒后自动恢复，"
+                                "建议将检测间隔调大至 120 秒以上",
+                            )
+
+                        if not has_live_auth:
+                            last_error = (
+                                f"快手直播站风控限流（{err_title}）：请配置有效的 live.kuaishou.com 登录 Cookie 并调大检测间隔"
+                            )
+                            if cookie_sig != "anon":
+                                self._mark_cookie_cooldown(cookie_sig, _KS_COOKIE_COOLDOWN_SECONDS)
+                            else:
+                                self._mark_cookie_cooldown("anon", _KS_ANON_RATE_LIMIT_COOLDOWN)
+                            if idx + 1 < len(active_candidates):
+                                continue
+                            return None, last_error
+
+                        last_error = (
+                            f"快手风控限流（{err_title}），已临时冷却当前账号，建议将检测间隔调大至 120 秒以上"
+                        )
+                        self._mark_cookie_cooldown(cookie_sig, _KS_AUTH_WAF_COOLDOWN)
+                        if idx + 1 < len(active_candidates):
+                            continue
                         return None, last_error
 
-                _KS_RATE_LIMIT_UNTIL = 0.0
-                _KS_RATE_LIMIT_ERROR = None
                 _ks_cache_put(_KS_STATE_CACHE, state_key, state, _KS_STATE_CACHE_MAX)
                 return state, None
 
@@ -406,25 +530,73 @@ class KuaishouLiveAdapter(BasePlatformAdapter):
             _KS_FETCH_LOCK.release()
 
     def check_live(
-        self, room_url: str, quality: str = "best", cookie_file: Optional[str] = None, need_stream: bool = True
+        self,
+        room_url: str,
+        quality: str = "best",
+        cookie_file: Optional[str] = None,
+        need_stream: bool = True,
+        cookie_files: Optional[List[str]] = None,
     ) -> LiveStreamInfo:
         # Total deadline across resolve + status + stream requests/retries.
         with deadline_scope(config.parse_timeout_seconds):
-            return self._check_live_inner(room_url, quality=quality, cookie_file=cookie_file)
+            return self._check_live_inner(
+                room_url, quality=quality, cookie_file=cookie_file, cookie_files=cookie_files
+            )
 
     def _check_live_inner(
-        self, room_url: str, quality: str = "best", cookie_file: Optional[str] = None
+        self,
+        room_url: str,
+        quality: str = "best",
+        cookie_file: Optional[str] = None,
+        cookie_files: Optional[List[str]] = None,
     ) -> LiveStreamInfo:
         cleaned_url = _extract_url(room_url)
         safe_url = validate_external_url(cleaned_url, allow_private=config.allow_private_urls)
-        live_cookies, has_live_auth = _parse_live_cookies(cookie_file)
-        cookie_sig = (
-            hashlib.sha256(
-                json.dumps(sorted(live_cookies.items()), ensure_ascii=False).encode("utf-8")
-            ).hexdigest()[:16]
-            if has_live_auth and live_cookies
-            else "anon"
-        )
+
+        # Build the cookie-pool candidate list: every user-supplied live cookie
+        # (newest first), each keyed by its own signature so rate-limit benching
+        # is per-account. The cookieless anonymous session is always the last
+        # resort so a flagged account never blocks detection entirely.
+        cookie_candidates: List[Tuple[str, Dict[str, str], bool]] = []
+        if cookie_files:
+            for cf in cookie_files:
+                ck, has_auth = _parse_live_cookies(cf)
+                sig = (
+                    hashlib.sha256(
+                        json.dumps(sorted(ck.items()), ensure_ascii=False).encode("utf-8")
+                    ).hexdigest()[:16]
+                    if has_auth and ck
+                    else "anon"
+                )
+                # Avoid duplicate identical cookies in the pool.
+                if any(existing[0] == sig for existing in cookie_candidates):
+                    continue
+                cookie_candidates.append((sig, ck, has_auth))
+        elif cookie_file:
+            live_cookies, has_live_auth = _parse_live_cookies(cookie_file)
+            sig = (
+                hashlib.sha256(
+                    json.dumps(sorted(live_cookies.items()), ensure_ascii=False).encode("utf-8")
+                ).hexdigest()[:16]
+                if has_live_auth and live_cookies
+                else "anon"
+            )
+            cookie_candidates.append((sig, live_cookies, has_live_auth))
+
+        # Put authenticated cookies first; anonymous cookieless session last.
+        cookie_candidates.sort(key=lambda c: (not c[2], c[0] == "anon"))
+        cookie_candidates.append(("anon", {}, False))
+        # De-duplicate the trailing anonymous entry if already present.
+        seen: set = set()
+        deduped: List[Tuple[str, Dict[str, str], bool]] = []
+        for sig, ck, auth in cookie_candidates:
+            if sig in seen:
+                continue
+            seen.add(sig)
+            deduped.append((sig, ck, auth))
+        cookie_candidates = deduped
+
+        primary_sig = cookie_candidates[0][0] if cookie_candidates else "anon"
         headers = {"User-Agent": PC_UA, "Referer": "https://live.kuaishou.com/"}
 
         try:
@@ -433,7 +605,7 @@ class KuaishouLiveAdapter(BasePlatformAdapter):
                 timeout=httpx.Timeout(15.0, connect=10.0),
                 headers=headers,
             ) as resolve_client:
-                principal_id = self._resolve_principal_id(resolve_client, safe_url, cookie_sig=cookie_sig)
+                principal_id = self._resolve_principal_id(resolve_client, safe_url, cookie_sig=primary_sig)
             if not principal_id:
                 return LiveStreamInfo(
                     platform_code=self.code,
@@ -443,20 +615,7 @@ class KuaishouLiveAdapter(BasePlatformAdapter):
                     error="无法从快手链接中提取主播 ID，请使用快手直播间或主播主页分享链接",
                 )
 
-            # Try anonymous Chrome session first for public live rooms (avoids
-            # flagged/captcha'd cookies), and fall back to authenticated live cookies
-            # if anonymous fetch fails. If the anonymous session was recently
-            # IP-rate-limited by Kuaishou ("请求过快"), go cookie-first instead so
-            # checks keep working on the authenticated session.
-            cookie_candidates: List[Dict[str, str]] = [{}]
-            if has_live_auth and live_cookies:
-                cookie_candidates.append(live_cookies)
-            if time.monotonic() < _KS_ANON_BLOCKED_UNTIL and len(cookie_candidates) > 1:
-                cookie_candidates.reverse()
-
-            state, err_msg = self._fetch_live_state(
-                principal_id, headers, cookie_candidates, has_live_auth=has_live_auth, cookie_sig=cookie_sig
-            )
+            state, err_msg = self._fetch_live_state(principal_id, headers, cookie_candidates)
             if state is None:
                 return LiveStreamInfo(
                     platform_code=self.code,
@@ -487,6 +646,18 @@ class KuaishouLiveAdapter(BasePlatformAdapter):
             caption = live_stream.get("caption") or (f"{streamer_name}的快手直播" if streamer_name else None)
 
             if not is_living:
+                if _ks_room_missing(item):
+                    return LiveStreamInfo(
+                        platform_code=self.code,
+                        room_url=safe_url,
+                        is_live=False,
+                        engine=self.engine_name,
+                        error=(
+                            "快手直播间不存在或主播 ID 无效：快手直播站未收录该 ID"
+                            "（App 内的数字 UID 不能直接当作直播间地址使用）。"
+                            "请在快手 App 打开该主播主页，通过「分享 → 复制链接」取得链接后重新添加"
+                        ),
+                    )
                 return LiveStreamInfo(
                     platform_code=self.code,
                     room_url=safe_url,

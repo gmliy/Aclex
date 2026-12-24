@@ -102,7 +102,7 @@ func NewManager(cfg *config.Config, db *database.DB, q *queue.Client, logger *sl
 		DB:         db,
 		Queue:      q,
 		Logger:     logger,
-		HTTPClient: &http.Client{Timeout: 30 * time.Second},
+		HTTPClient: &http.Client{Timeout: 95 * time.Second},
 		Notifier:   notify.NewDispatcher(cfg, db, q, logger),
 		WorkerID:   "recorder-" + host,
 	}
@@ -307,11 +307,15 @@ func ffmpegReconnectArgs(streamURL string) []string {
 	if strings.HasSuffix(path, ".m3u8") {
 		// -extension_picky 0: some LLHLS playlists use segment extensions
 		// ffmpeg rejects by default (.pts).
+		// -http_persistent 0: avoids FFmpeg 9.1 libavformat/hls.c
+		// assertion crash (v->input == NULL) when a persistent keepalive
+		// connection fails mid-reload or hits a 404 segment/init section.
 		return []string{
 			"-reconnect", "1",
 			"-reconnect_on_network_error", "1",
 			"-reconnect_on_http_error", "5xx,429",
 			"-reconnect_delay_max", "5",
+			"-http_persistent", "0",
 			"-extension_picky", "0",
 		}
 	}
@@ -386,6 +390,12 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 		m.failSession(context.Background(), job.SessionID, job.UserID, "failed to create temp recording directory: "+err.Error())
 		return
 	}
+	if free := diskFreeBytes(tempDir); free >= 0 && free < minRecordingFreeBytes {
+		m.failSession(context.Background(), job.SessionID, job.UserID,
+			fmt.Sprintf("insufficient disk space to start recording: free %d MB", free/(1024*1024)))
+		return
+	}
+	m.Logger.Info("recording session started", "session_id", job.SessionID, "platform", job.PlatformCode)
 	handedOff := false
 	defer func() {
 		if !handedOff {
@@ -447,9 +457,10 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 			}
 			continue
 		}
-		// Parser HTTP 200 with a transient error (e.g. upstream timeout) must be retried
-		// instead of misclassifying the streamer as offline and stopping the recording.
-		if !streamInfo.IsLive && strings.TrimSpace(streamInfo.Error) != "" {
+		// Parser HTTP 200 with a transient error (e.g. upstream timeout or
+		// playlist fetch failure where is_live=true but stream_url is empty)
+		// must be retried instead of misclassifying the streamer as offline.
+		if (!streamInfo.IsLive || streamInfo.StreamURL == "") && strings.TrimSpace(streamInfo.Error) != "" {
 			lastParserErr = strings.TrimSpace(streamInfo.Error)
 			isNonTransient := strings.Contains(lastParserErr, "收费直播") ||
 				strings.Contains(lastParserErr, "非公开状态") ||
@@ -728,6 +739,14 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 		if stoppedByUser || stoppedByShutdown {
 			break
 		}
+		if strings.Contains(lastFFmpegErr, "No space left on device") {
+			m.Logger.Error("disk full during recording, finalizing captured segments without retry", "session_id", job.SessionID)
+			break
+		}
+		if free := diskFreeBytes(tempDir); free >= 0 && free < minRecordingFreeBytes && calcDirSize(tempDir) > 0 {
+			m.Logger.Error("disk space low during recording, finalizing captured segments", "session_id", job.SessionID, "free_bytes", free)
+			break
+		}
 
 		// Reset consecutive failure count whenever this run captured meaningful data
 		// so long recordings survive intermittent CDN drops.
@@ -770,9 +789,10 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 	if totalSize > 0 {
 		// Keep status as 'running' until media-worker finishes merging & integrity check
 		// so UI doesn't show premature 'completed' and DeleteRecording cannot wipe tempDir mid-postprocess.
+		// Set ended_at now to mark capture finished and distinguish finalizing/merging from active recording.
 		if _, err := m.DB.Pool.Exec(finalizeCtx, `
 			UPDATE recording_sessions
-			SET status = 'running', duration_seconds = $2, file_size_bytes = $3, ffmpeg_pid = NULL, updated_at = NOW()
+			SET status = 'running', duration_seconds = $2, file_size_bytes = $3, ffmpeg_pid = NULL, ended_at = COALESCE(ended_at, NOW()), updated_at = NOW()
 			WHERE id = $1::uuid
 		`, job.SessionID, totalDur, totalSize); err != nil {
 			m.Logger.Error("failed to update recording session stats before postprocess", "session_id", job.SessionID, "error", err)
@@ -788,7 +808,8 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 			"final_status":  finalStatus,
 		}); err == nil {
 			handedOff = true
-			finalStatus = "running"
+			finalStatus = "finalizing"
+			m.Logger.Info("recording captured, handed off to media-worker for merge", "session_id", job.SessionID, "total_bytes", totalSize, "duration_seconds", totalDur)
 		} else {
 			m.Logger.Error("failed to enqueue recording postprocess job", "session_id", job.SessionID, "error", err)
 			// Keep tempDir on disk if postprocess enqueue failed during shutdown so segments aren't silently destroyed
@@ -901,3 +922,15 @@ func calcDirSize(dir string) int64 {
 	})
 	return total
 }
+
+// diskFreeBytes returns free bytes on the filesystem holding path, or -1
+// when it cannot be determined (callers then skip the check).
+func diskFreeBytes(path string) int64 {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return -1
+	}
+	return int64(st.Bavail) * int64(st.Bsize)
+}
+
+const minRecordingFreeBytes = 512 * 1024 * 1024

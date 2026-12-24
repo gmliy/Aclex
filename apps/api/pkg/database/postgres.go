@@ -112,6 +112,15 @@ func (db *DB) EnsureSchema(ctx context.Context) error {
 	if _, err := db.Pool.Exec(ctx, `ALTER TABLE live_rooms ADD COLUMN IF NOT EXISTS avatar_url TEXT`); err != nil {
 		return fmt.Errorf("ensure live_rooms.avatar_url: %w", err)
 	}
+	// Per-key Shortcuts save binding: save_to '' = follow the
+	// owner's global auto-save setting, 'none' = phone only, otherwise
+	// local/openlist/r2/s3/default; save_dir = bound directory/prefix.
+	if _, err := db.Pool.Exec(ctx, `ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS save_to TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("ensure api_keys.save_to: %w", err)
+	}
+	if _, err := db.Pool.Exec(ctx, `ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS save_dir TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("ensure api_keys.save_dir: %w", err)
+	}
 	_, err := db.Pool.Exec(ctx, `
 		INSERT INTO platforms (code, name, category, engine, enabled, capabilities, version, health_status, domains)
 		VALUES

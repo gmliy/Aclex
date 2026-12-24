@@ -7,9 +7,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/gmliy/aclex/apps/api/pkg/config"
 	"github.com/gmliy/aclex/apps/api/pkg/database"
@@ -99,6 +102,11 @@ func (r *Runner) dispatchLiveRoomChecks(ctx context.Context) {
 		JOIN platforms p ON p.code = lr.platform_code AND p.enabled = TRUE
 		WHERE lr.monitor_enabled = TRUE
 		  AND (lr.next_check_at IS NULL OR lr.next_check_at <= NOW())
+		  AND NOT EXISTS (
+		      SELECT 1 FROM recording_sessions rs
+		      WHERE rs.live_room_id = lr.id
+		        AND rs.status IN ('pending', 'queued', 'running', 'retrying')
+		  )
 		ORDER BY lr.next_check_at ASC NULLS FIRST
 		LIMIT 50
 		FOR UPDATE OF lr SKIP LOCKED
@@ -521,39 +529,6 @@ func (r *Runner) recoverQueuedRecordingTasks(ctx context.Context) (int, int, int
 }
 
 func (r *Runner) cleanupOrphanRecordingTempDirs(ctx context.Context) int {
-	rows, err := r.DB.Pool.Query(ctx, `
-		SELECT id::text, temp_dir
-		FROM recording_sessions
-		WHERE status = 'interrupted'
-		  AND updated_at < NOW() - INTERVAL '24 hours'
-		  AND temp_dir IS NOT NULL
-		  AND temp_dir <> ''
-		  AND final_media_file_id IS NULL
-		LIMIT 50
-	`)
-	if err != nil {
-		return 0
-	}
-	type orphanRec struct {
-		id      string
-		tempDir string
-	}
-	var orphans []orphanRec
-	for rows.Next() {
-		var o orphanRec
-		if err := rows.Scan(&o.id, &o.tempDir); err == nil {
-			orphans = append(orphans, o)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		r.Logger.Warn("iterating orphan recording temp_dirs failed", "error", err)
-	}
-	rows.Close()
-
-	if len(orphans) == 0 {
-		return 0
-	}
-
 	store, err := storage.NewLocalStorage(r.Cfg.StorageRoot)
 	if err != nil {
 		r.Logger.Warn("failed to initialize storage for orphan temp_dir cleanup", "error", err)
@@ -561,17 +536,104 @@ func (r *Runner) cleanupOrphanRecordingTempDirs(ctx context.Context) int {
 	}
 
 	cleaned := 0
-	for _, o := range orphans {
-		if err := store.DeleteDir(ctx, o.tempDir); err != nil {
-			r.Logger.Warn("failed to clean orphan recording temp_dir", "session_id", o.id, "temp_dir", o.tempDir, "error", err)
-			continue
+	rows, err := r.DB.Pool.Query(ctx, `
+		SELECT id::text, temp_dir
+		FROM recording_sessions
+		WHERE status IN ('interrupted', 'failed', 'cancelled')
+		  AND updated_at < NOW() - INTERVAL '24 hours'
+		  AND temp_dir IS NOT NULL
+		  AND temp_dir <> ''
+		  AND final_media_file_id IS NULL
+		LIMIT 50
+	`)
+	if err == nil {
+		type orphanRec struct {
+			id      string
+			tempDir string
 		}
-		if _, err := r.DB.Pool.Exec(ctx, `UPDATE recording_sessions SET temp_dir = NULL WHERE id = $1::uuid`, o.id); err != nil {
-			r.Logger.Warn("failed to clear orphan recording temp_dir in db", "session_id", o.id, "error", err)
-			continue
+		var orphans []orphanRec
+		for rows.Next() {
+			var o orphanRec
+			if err := rows.Scan(&o.id, &o.tempDir); err == nil {
+				orphans = append(orphans, o)
+			}
 		}
-		cleaned++
+		if err := rows.Err(); err != nil {
+			r.Logger.Warn("iterating orphan recording temp_dirs failed", "error", err)
+		}
+		rows.Close()
+
+		for _, o := range orphans {
+			if err := store.DeleteDir(ctx, o.tempDir); err != nil {
+				r.Logger.Warn("failed to clean orphan recording temp_dir", "session_id", o.id, "temp_dir", o.tempDir, "error", err)
+				continue
+			}
+			if _, err := r.DB.Pool.Exec(ctx, `UPDATE recording_sessions SET temp_dir = NULL WHERE id = $1::uuid`, o.id); err != nil {
+				r.Logger.Warn("failed to clear orphan recording temp_dir in db", "session_id", o.id, "error", err)
+				continue
+			}
+			cleaned++
+		}
 	}
+
+	// Also scan disk for unreferenced tmp/rec_<uuid> directories whose DB row was
+	// already deleted (e.g. via ClearFinishedRecordings / DeleteRecording) and
+	// whose mtime is older than 24 hours.
+	tmpRoot := filepath.Join(store.Root, "tmp")
+	if entries, readErr := os.ReadDir(tmpRoot); readErr == nil {
+		cutoff := time.Now().Add(-24 * time.Hour)
+		scanned := 0
+		for _, entry := range entries {
+			if scanned >= 50 || ctx.Err() != nil {
+				break
+			}
+			name := entry.Name()
+			if !entry.IsDir() || !strings.HasPrefix(name, "rec_") {
+				continue
+			}
+			sessionID := strings.TrimPrefix(name, "rec_")
+			if _, parseErr := uuid.Parse(sessionID); parseErr != nil {
+				continue
+			}
+			info, statErr := entry.Info()
+			if statErr != nil || info.ModTime().After(cutoff) {
+				continue
+			}
+			scanned++
+			var activeCount int
+			if qErr := r.DB.Pool.QueryRow(ctx, `
+				SELECT COUNT(*) FROM recording_sessions
+				WHERE id = $1::uuid
+				  AND (status IN ('pending', 'queued', 'running', 'retrying') OR updated_at >= NOW() - INTERVAL '24 hours')
+			`, sessionID).Scan(&activeCount); qErr != nil || activeCount > 0 {
+				continue
+			}
+			if delErr := store.DeleteDir(ctx, filepath.Join("tmp", name)); delErr == nil {
+				cleaned++
+			}
+		}
+	}
+
+	// Clean stale *_concat_*.txt files left behind in recordings/ if media-worker
+	// was killed mid-merge before its finally block could remove them.
+	recRoot := filepath.Join(store.Root, "recordings")
+	if entries, readErr := os.ReadDir(recRoot); readErr == nil {
+		concatCutoff := time.Now().Add(-6 * time.Hour)
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.Contains(name, "_concat_") || !strings.HasSuffix(name, ".txt") {
+				continue
+			}
+			info, statErr := entry.Info()
+			if statErr != nil || info.ModTime().After(concatCutoff) {
+				continue
+			}
+			if remErr := os.Remove(filepath.Join(recRoot, name)); remErr == nil {
+				cleaned++
+			}
+		}
+	}
+
 	return cleaned
 }
 
