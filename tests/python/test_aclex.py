@@ -3248,3 +3248,277 @@ def test_kuaishou_captcha_cooldown_duration_and_logging(tmp_path, monkeypatch, c
     res_new = adapter.check_live("https://live.kuaishou.com/u/room_cap", cookie_files=[str(new_cookie)])
     assert res_new.is_live is True
 
+
+def test_recording_snapshot_scoring_prefers_bright_sharp_over_dark_flat():
+    dark_flat = ffmpeg_ops._score_snapshot_candidate(
+        size_bytes=5_000,
+        width=1280,
+        height=720,
+        stats={"YAVG": 12.0, "YMIN": 5.0, "YMAX": 20.0, "SATAVG": 2.0},
+    )
+    bright_sharp = ffmpeg_ops._score_snapshot_candidate(
+        size_bytes=220_000,
+        width=1280,
+        height=720,
+        stats={"YAVG": 145.0, "YMIN": 16.0, "YMAX": 240.0, "SATAVG": 30.0},
+    )
+    assert bright_sharp > dark_flat
+
+
+def test_extract_recording_snapshots_and_finalize_registers_six_images(tmp_path: Path, monkeypatch):
+    # Generate a 10-second synthetic recording with moving testsrc2 pattern so
+    # each sampled timestamp has a distinct visual frame.
+    seg = tmp_path / "tmp" / "rec_44444444-4444-4444-4444-444444444444" / "part_000_0000.ts"
+    seg.parent.mkdir(parents=True)
+    rc = subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10:duration=10",
+            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "10",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-f", "mpegts", str(seg),
+        ],
+        capture_output=True,
+        check=False,
+    ).returncode
+    assert rc == 0
+
+    mw_main = _load_media_worker_main(monkeypatch)
+    try:
+        registered = []
+        updated = []
+        monkeypatch.setattr(mw_main, "STORAGE_ROOT", tmp_path)
+        monkeypatch.setattr(
+            mw_main,
+            "_get_recording_meta",
+            lambda sid: {
+                "streamer_name": "测试主播",
+                "stream_title": "今晚直播",
+                "room_url": "https://live.kuaishou.com/u/test_streamer",
+                "room_id": "test_streamer",
+                "avatar_url": "https://cdn.example.com/avatar.jpg",
+                "snapshot_count": 6,
+            },
+        )
+        monkeypatch.setattr(
+            mw_main,
+            "_register_media",
+            lambda payload: registered.append(payload) or f"mid-{len(registered)}",
+        )
+        monkeypatch.setattr(mw_main, "_update_recording", lambda sid, payload, retries=4: updated.append((sid, payload)) or True)
+
+        mw_main._finalize_recording(
+            {
+                "session_id": "44444444-4444-4444-4444-444444444444",
+                "user_id": "u-test",
+                "platform_code": "kuaishou",
+                "temp_dir": str(seg.parent),
+                "output_format": "mp4",
+                "final_status": "completed",
+            }
+        )
+
+        rec_entries = [r for r in registered if r["media_type"] == "recording"]
+        snap_entries = [r for r in registered if r["media_type"] == "image"]
+        assert len(rec_entries) == 1
+        assert len(snap_entries) == 6
+        assert rec_entries[0].get("cover_path", "").startswith("covers/")
+        assert (tmp_path / rec_entries[0]["cover_path"]).is_file()
+
+        for idx, snap in enumerate(snap_entries, start=1):
+            assert snap["source_type"] == "recording_snapshot"
+            assert snap["storage_path"].startswith("images/")
+            assert (tmp_path / snap["storage_path"]).is_file()
+            assert snap.get("cover_path", "").startswith("covers/")
+            assert (tmp_path / snap["cover_path"]).is_file()
+            meta = snap["metadata"]
+            assert meta["author"] == "测试主播"
+            assert meta["author_url"] == "https://live.kuaishou.com/u/test_streamer"
+            assert meta["author_id"] == "test_streamer"
+            assert meta["author_avatar"] == "https://cdn.example.com/avatar.jpg"
+            assert meta["snapshot_index"] == idx
+            assert meta["snapshot_total"] == 6
+
+        assert updated and updated[-1][1]["status"] == "completed"
+        assert updated[-1][1]["integrity_verified"] is True
+    finally:
+        mw_main._http_client.close()
+
+
+def test_select_diverse_snapshots_deduplicates_visually_similar_frames():
+    fp_pose_a1 = (0xAAAAAAAAAAAAAAAA, bytes([120] * 72))
+    fp_pose_a2 = (0xAAAAAAAAAAAAAAAB, bytes([122] * 72))  # Hamming=1, MAD=2 -> visually similar to A1
+    fp_pose_b = (0x5555555555555555, bytes([40] * 72))    # Very different
+    fp_pose_c = (0xF0F0F0F00F0F0F0F, bytes([210] * 72))   # Very different
+
+    candidates = [
+        {"path": Path("a1.jpg"), "score": 95.0, "timestamp_seconds": 10.0, "fingerprint": fp_pose_a1},
+        {"path": Path("a2.jpg"), "score": 94.0, "timestamp_seconds": 12.0, "fingerprint": fp_pose_a2},
+        {"path": Path("b.jpg"), "score": 85.0, "timestamp_seconds": 30.0, "fingerprint": fp_pose_b},
+        {"path": Path("c.jpg"), "score": 80.0, "timestamp_seconds": 50.0, "fingerprint": fp_pose_c},
+    ]
+    selected = ffmpeg_ops._select_diverse_snapshots(candidates, target_count=3)
+    picked = {c["path"].name for c in selected}
+    # Must skip near-duplicate a2 in favor of visually distinct b and c.
+    assert picked == {"a1.jpg", "b.jpg", "c.jpg"}
+
+    # When requesting more frames than distinct poses, farthest-point backfill still fills the quota.
+    selected_all = ffmpeg_ops._select_diverse_snapshots(candidates, target_count=4)
+    assert len(selected_all) == 4
+
+
+def test_ai_snapshot_picker_parsing_and_contact_sheet(tmp_path: Path):
+    ai_spec = importlib.util.spec_from_file_location("ai_picker", ROOT / "services" / "media-worker" / "app" / "ai_picker.py")
+    ai_picker = importlib.util.module_from_spec(ai_spec)
+    assert ai_spec and ai_spec.loader
+    ai_spec.loader.exec_module(ai_picker)
+
+    assert ai_picker.parse_ai_selection('{"selected": [4, 2, 6, 1, 2, 99, 0]}', total=8, count=4) == [4, 2, 6, 1]
+    assert ai_picker.parse_ai_selection('<think>analyzing...</think>\n```json\n{"selected": [3, 1]}\n```', total=6, count=2) == [3, 1]
+    assert ai_picker.parse_ai_selection("Best picks: [5, 2, 4]", total=6, count=3) == [5, 2, 4]
+    assert ai_picker.parse_ai_selection("I cannot assist with this request.", total=6, count=3) == []
+
+    # Build a real numbered contact sheet from 5 synthetic JPEGs using FFmpeg.
+    imgs = []
+    for i, color in enumerate(("red", "green", "blue", "yellow", "cyan")):
+        p = tmp_path / f"img_{i}.jpg"
+        rc = subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c={color}:s=320x240:d=1", "-frames:v", "1", str(p)],
+            capture_output=True,
+            check=False,
+        ).returncode
+        assert rc == 0
+        imgs.append(p)
+    sheet = tmp_path / "sheet.jpg"
+    built = ffmpeg_ops.build_snapshot_contact_sheet(imgs, sheet, tile_size=180)
+    assert built == sheet and sheet.exists() and sheet.stat().st_size > 1000
+
+
+def test_extract_recording_snapshots_batches_large_ai_pool(tmp_path: Path, monkeypatch):
+    # Verify 12-shot AI curation splits a 24+ candidate pool into crisp <=16-tile
+    # batches and picks the exact target count across chronological halves.
+    vid = tmp_path / "long_clip.mp4"
+    rc = subprocess.run(
+        [
+            "ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=5:duration=20",
+            "-c:v", "libx264", "-preset", "ultrafast", str(vid),
+        ],
+        capture_output=True,
+        check=False,
+    ).returncode
+    assert rc == 0
+
+    ai_spec = importlib.util.spec_from_file_location("ai_picker_batch", ROOT / "services" / "media-worker" / "app" / "ai_picker.py")
+    ai_picker_mod = importlib.util.module_from_spec(ai_spec)
+    assert ai_spec and ai_spec.loader
+    ai_spec.loader.exec_module(ai_picker_mod)
+
+    calls = []
+
+    def _fake_pick(sheet_path, total, count, ai_config, timeout=45.0):
+        assert total <= 16
+        assert sheet_path.is_file()
+        calls.append((total, count))
+        return list(range(1, min(count, total) + 1))
+
+    monkeypatch.setattr(ai_picker_mod, "pick_snapshots_with_ai", _fake_pick)
+    monkeypatch.setitem(sys.modules, "app.ai_picker", ai_picker_mod)
+
+    snaps = ffmpeg_ops.extract_recording_snapshots(
+        vid,
+        tmp_path / "work",
+        count=12,
+        duration_seconds=20.0,
+        width=320,
+        height=240,
+        ai_config={"enabled": True, "api_base": "https://example.com/v1", "api_key": "k", "model": "m"},
+    )
+    assert len(snaps) == 12
+    assert len(calls) >= 2
+    assert sum(c for _, c in calls) == 12
+    assert sum(1 for s in snaps if s["is_best"]) == 1
+
+
+def test_parser_skips_live_monitor_check_when_recording_active(monkeypatch):
+    import app.main as parser_main
+
+    room_id = "11111111-1111-1111-1111-111111111111"
+    resolve_calls = []
+    status_calls = []
+
+    monkeypatch.setattr(parser_main, "_is_live_room_recording", lambda rid: rid == room_id)
+    monkeypatch.setattr(parser_main.registry, "resolve", lambda *a, **kw: resolve_calls.append((a, kw)))
+    monkeypatch.setattr(parser_main, "_update_live_room_status", lambda *a, **kw: status_calls.append((a, kw)))
+
+    # Scheduled check while recording is active must be skipped without touching platform adapter.
+    parser_main._handle_job(
+        "aclex:queue:live_monitor",
+        {
+            "live_room_id": room_id,
+            "user_id": "22222222-2222-2222-2222-222222222222",
+            "platform_code": "kuaishou",
+            "room_url": "https://live.kuaishou.com/u/demo",
+        },
+    )
+    assert resolve_calls == []
+    assert status_calls == []
+
+    # Explicit manual check (force=True) bypasses skip guard.
+    class _DummyAdapter:
+        code = "kuaishou"
+        cookie_pool = False
+
+        def check_live(self, *a, **kw):
+            from schemas.models import LiveStreamInfo
+            return LiveStreamInfo(platform_code="kuaishou", room_url="https://live.kuaishou.com/u/demo", is_live=True)
+
+    monkeypatch.setattr(parser_main.registry, "resolve", lambda *a, **kw: _DummyAdapter())
+    monkeypatch.setattr(parser_main, "_fetch_user_credentials", lambda *a, **kw: [])
+    parser_main._handle_job(
+        "aclex:queue:live_monitor",
+        {
+            "live_room_id": room_id,
+            "user_id": "22222222-2222-2222-2222-222222222222",
+            "platform_code": "kuaishou",
+            "room_url": "https://live.kuaishou.com/u/demo",
+            "force": True,
+        },
+    )
+    assert len(status_calls) == 1
+    assert status_calls[0][0][0] == room_id
+    assert status_calls[0][0][1]["live_status"] == "live"
+
+
+def test_is_live_room_recording_validates_uuid_and_fails_open(monkeypatch):
+    import app.main as parser_main
+
+    # Invalid UUID must fail closed to False without making an HTTP call.
+    called = []
+    monkeypatch.setattr(parser_main._http_client, "get", lambda *a, **kw: called.append(a))
+    assert parser_main._is_live_room_recording("../not-a-uuid") is False
+    assert called == []
+
+    class _Resp:
+        def __init__(self, code, payload):
+            self.status_code = code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    monkeypatch.setattr(
+        parser_main._http_client,
+        "get",
+        lambda *a, **kw: _Resp(200, {"data": {"active": True}}),
+    )
+    assert parser_main._is_live_room_recording("11111111-1111-1111-1111-111111111111") is True
+
+    def _boom(*a, **kw):
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(parser_main._http_client, "get", _boom)
+    assert parser_main._is_live_room_recording("11111111-1111-1111-1111-111111111111") is False
+
+
+
+
+
+

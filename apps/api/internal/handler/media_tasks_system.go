@@ -42,28 +42,36 @@ func (s *Server) ListMediaFiles(w http.ResponseWriter, r *http.Request) {
 	// file_id locates the page containing that file (used when jumping
 	// from the task center): ignore filters/sort and jump to its page
 	// under the default newest-first ordering.
+	locating := false
 	if locateID := strings.TrimSpace(r.URL.Query().Get("file_id")); isValidUUID(locateID) {
-		var rank int64
-		err := s.DB.Pool.QueryRow(r.Context(), `
-			SELECT COUNT(*) FROM media_files mf
-			WHERE mf.user_id = $1::uuid
-			  AND (mf.created_at, mf.id) > (SELECT created_at, id FROM media_files WHERE id = $2::uuid AND user_id = $1::uuid)
-		`, uid, locateID).Scan(&rank)
-		if err == nil {
-			// rank counts rows before the target; if the target does not
-			// exist the subquery is NULL and rank is 0, which would jump
-			// to page 1 — verify existence before applying.
-			var exists bool
-			_ = s.DB.Pool.QueryRow(r.Context(),
-				`SELECT EXISTS(SELECT 1 FROM media_files WHERE id = $1::uuid AND user_id = $2::uuid)`,
-				locateID, uid).Scan(&exists)
-			if exists {
+		var targetSourceType string
+		if existErr := s.DB.Pool.QueryRow(r.Context(),
+			`SELECT source_type FROM media_files WHERE id = $1::uuid AND user_id = $2::uuid`,
+			locateID, uid).Scan(&targetSourceType); existErr == nil {
+			var rank int64
+			rankQuery := `
+				SELECT COUNT(*) FROM media_files mf
+				WHERE mf.user_id = $1::uuid
+				  AND (mf.created_at, mf.id) > (SELECT created_at, id FROM media_files WHERE id = $2::uuid AND user_id = $1::uuid)
+			`
+			if targetSourceType != "recording_snapshot" {
+				rankQuery += ` AND mf.source_type <> 'recording_snapshot'`
+			}
+			if err := s.DB.Pool.QueryRow(r.Context(), rankQuery, uid, locateID).Scan(&rank); err == nil {
+				locating = true
 				mediaType, platformCode, search, sortBy = "", "", "", ""
+				if targetSourceType == "recording_snapshot" {
+					mediaType = "image"
+				}
 				page = int(rank)/pageSize + 1
 				offset = (page - 1) * pageSize
 			}
 		}
 	}
+
+	groupAuthor := strings.TrimSpace(r.URL.Query().Get("group_author"))
+	groupUnassigned := r.URL.Query().Get("group_unassigned") == "1"
+	groupPlatformVals, hasGroupPlatform := r.URL.Query()["group_platform"]
 
 	where := `WHERE mf.user_id = $1::uuid`
 	args := []any{uid}
@@ -72,11 +80,33 @@ func (s *Server) ListMediaFiles(w http.ResponseWriter, r *http.Request) {
 		where += ` AND mf.media_type = $` + strconv.Itoa(idx)
 		args = append(args, mediaType)
 		idx++
+	} else if !locating {
+		// Recording auto-snapshots belong exclusively to the Images category
+		// so the default "All" tab is not flooded with screenshots.
+		where += ` AND mf.source_type <> 'recording_snapshot'`
 	}
 	if platformCode != "" {
 		where += ` AND mf.platform_code = $` + strconv.Itoa(idx)
 		args = append(args, platformCode)
 		idx++
+	}
+	if !locating {
+		if hasGroupPlatform {
+			gp := ""
+			if len(groupPlatformVals) > 0 {
+				gp = strings.ToLower(strings.TrimSpace(groupPlatformVals[0]))
+			}
+			where += ` AND LOWER(COALESCE(NULLIF(mf.platform_code, ''), NULLIF(lr.platform_code, ''), '')) = $` + strconv.Itoa(idx)
+			args = append(args, gp)
+			idx++
+		}
+		if groupUnassigned {
+			where += ` AND COALESCE(NULLIF(mf.metadata->>'author', ''), NULLIF(pt.result_summary->>'author', ''), NULLIF(lr.streamer_name, ''), '') = ''`
+		} else if groupAuthor != "" {
+			where += ` AND LOWER(COALESCE(NULLIF(mf.metadata->>'author', ''), NULLIF(pt.result_summary->>'author', ''), NULLIF(lr.streamer_name, ''), '')) = LOWER($` + strconv.Itoa(idx) + `)`
+			args = append(args, groupAuthor)
+			idx++
+		}
 	}
 	if search != "" {
 		p := strconv.Itoa(idx)
@@ -97,7 +127,7 @@ func (s *Server) ListMediaFiles(w http.ResponseWriter, r *http.Request) {
 
 	fromClause := `FROM media_files mf
 		LEFT JOIN parse_tasks pt ON mf.source_type = 'download' AND pt.id = mf.source_task_id
-		LEFT JOIN recording_sessions rs ON mf.source_type = 'recording' AND rs.id = mf.source_task_id
+		LEFT JOIN recording_sessions rs ON mf.source_type IN ('recording', 'recording_snapshot') AND rs.id = mf.source_task_id
 		LEFT JOIN live_rooms lr ON lr.id = rs.live_room_id `
 	var total int64
 	_ = s.DB.Pool.QueryRow(r.Context(), `SELECT COUNT(*) `+fromClause+where, args...).Scan(&total)
@@ -149,6 +179,254 @@ func (s *Server) ListMediaFiles(w http.ResponseWriter, r *http.Request) {
 	response.Paginated(w, items, page, pageSize, total)
 }
 
+type MediaImageGroupPreview struct {
+	ID            string    `json:"id"`
+	Title         string    `json:"title"`
+	FileName      string    `json:"file_name"`
+	CoverPath     *string   `json:"cover_path,omitempty"`
+	FileSizeBytes int64     `json:"file_size_bytes"`
+	Width         *int      `json:"width,omitempty"`
+	Height        *int      `json:"height,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+type MediaImageGroup struct {
+	GroupKey        string                   `json:"group_key"`
+	PlatformCode    string                   `json:"platform_code"`
+	Author          string                   `json:"author"`
+	AuthorURL       string                   `json:"author_url,omitempty"`
+	AuthorID        string                   `json:"author_id,omitempty"`
+	AuthorAvatar    string                   `json:"author_avatar,omitempty"`
+	AvatarMediaID   string                   `json:"avatar_media_id,omitempty"`
+	ImageCount      int64                    `json:"image_count"`
+	TotalSizeBytes  int64                    `json:"total_size_bytes"`
+	LatestCreatedAt time.Time                `json:"latest_created_at"`
+	PreviewItems    []MediaImageGroupPreview `json:"preview_items"`
+}
+
+// ListMediaImageGroups aggregates all image files in the user's media library
+// by (platform_code, author) so screenshots from the same streamer appear
+// together as one album card.
+func (s *Server) ListMediaImageGroups(w http.ResponseWriter, r *http.Request) {
+	uid := middleware.UserIDFromContext(r.Context())
+	platformCode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("platform_code")))
+	search := strings.TrimSpace(r.URL.Query().Get("q"))
+	if runes := []rune(search); len(runes) > 200 {
+		search = string(runes[:200])
+	}
+	sortBy := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("sort")))
+	page, pageSize, offset := parsePagination(r)
+
+	where := `WHERE mf.user_id = $1::uuid AND mf.media_type = 'image'`
+	args := []any{uid}
+	idx := 2
+	if platformCode != "" {
+		where += ` AND LOWER(COALESCE(NULLIF(mf.platform_code, ''), NULLIF(lr.platform_code, ''), '')) = $` + strconv.Itoa(idx)
+		args = append(args, platformCode)
+		idx++
+	}
+	if search != "" {
+		p := strconv.Itoa(idx)
+		where += ` AND (mf.title ILIKE $` + p + ` ESCAPE '\' OR mf.file_name ILIKE $` + p + ` ESCAPE '\' OR COALESCE(NULLIF(mf.metadata->>'author', ''), NULLIF(pt.result_summary->>'author', ''), NULLIF(lr.streamer_name, ''), '') ILIKE $` + p + ` ESCAPE '\')`
+		args = append(args, "%"+escapeILIKE(search)+"%")
+		idx++
+	}
+
+	orderClause := `ORDER BY latest_created_at DESC, eff_platform ASC, author_key ASC`
+	switch sortBy {
+	case "size_desc":
+		orderClause = `ORDER BY total_size_bytes DESC, latest_created_at DESC`
+	case "size_asc":
+		orderClause = `ORDER BY total_size_bytes ASC, latest_created_at DESC`
+	case "oldest":
+		orderClause = `ORDER BY latest_created_at ASC, eff_platform ASC, author_key ASC`
+	}
+
+	baseCTE := `
+		WITH base AS (
+			SELECT
+				mf.id,
+				mf.title,
+				mf.file_name,
+				mf.cover_path,
+				mf.file_size_bytes,
+				mf.width,
+				mf.height,
+				mf.created_at,
+				LOWER(COALESCE(NULLIF(mf.platform_code, ''), NULLIF(lr.platform_code, ''), '')) AS eff_platform,
+				COALESCE(NULLIF(mf.metadata->>'author', ''), NULLIF(pt.result_summary->>'author', ''), NULLIF(lr.streamer_name, ''), '') AS eff_author,
+				COALESCE(NULLIF(mf.metadata->>'author_url', ''), NULLIF(pt.result_summary->>'author_url', ''), NULLIF(lr.room_url, ''), '') AS eff_author_url,
+				COALESCE(NULLIF(mf.metadata->>'author_id', ''), NULLIF(pt.result_summary->'raw_summary'->>'author_id', ''), NULLIF(lr.room_id, ''), '') AS eff_author_id,
+				COALESCE(NULLIF(mf.metadata->>'author_avatar', ''), NULLIF(pt.result_summary->>'author_avatar', ''), NULLIF(lr.avatar_url, ''), '') AS eff_author_avatar
+			FROM media_files mf
+			LEFT JOIN parse_tasks pt ON mf.source_type = 'download' AND pt.id = mf.source_task_id
+			LEFT JOIN recording_sessions rs ON mf.source_type IN ('recording', 'recording_snapshot') AND rs.id = mf.source_task_id
+			LEFT JOIN live_rooms lr ON lr.id = rs.live_room_id
+			` + where + `
+		),
+		ranked AS (
+			SELECT *,
+				LOWER(eff_author) AS author_key,
+				ROW_NUMBER() OVER (PARTITION BY eff_platform, LOWER(eff_author) ORDER BY created_at DESC, id DESC) AS rn
+			FROM base
+		),
+		grouped AS (
+			SELECT
+				eff_platform,
+				author_key,
+				MAX(CASE WHEN rn = 1 THEN eff_author ELSE '' END) AS author,
+				COALESCE(MAX(NULLIF(eff_author_url, '')), '') AS author_url,
+				COALESCE(MAX(NULLIF(eff_author_id, '')), '') AS author_id,
+				COALESCE(MAX(NULLIF(eff_author_avatar, '')), '') AS author_avatar,
+				COALESCE(MAX(CASE WHEN eff_author_avatar <> '' THEN id::text ELSE NULL END), '') AS avatar_media_id,
+				COUNT(*) AS image_count,
+				COALESCE(SUM(file_size_bytes), 0) AS total_size_bytes,
+				MAX(created_at) AS latest_created_at,
+				COALESCE(
+					jsonb_agg(
+						jsonb_build_object(
+							'id', id::text,
+							'title', title,
+							'file_name', file_name,
+							'cover_path', cover_path,
+							'file_size_bytes', file_size_bytes,
+							'width', width,
+							'height', height,
+							'created_at', created_at
+						) ORDER BY created_at DESC, id DESC
+					) FILTER (WHERE rn <= 4),
+					'[]'::jsonb
+				) AS preview_items
+			FROM ranked
+			GROUP BY eff_platform, author_key
+		)
+	`
+
+	var total int64
+	_ = s.DB.Pool.QueryRow(r.Context(), baseCTE+` SELECT COUNT(*) FROM grouped`, args...).Scan(&total)
+
+	query := baseCTE + `
+		SELECT eff_platform, author, author_url, author_id, author_avatar, avatar_media_id,
+		       image_count, total_size_bytes, latest_created_at, preview_items
+		FROM grouped
+		` + orderClause + ` LIMIT $` + strconv.Itoa(idx) + ` OFFSET $` + strconv.Itoa(idx+1)
+	args = append(args, pageSize, offset)
+
+	rows, err := s.DB.Pool.Query(r.Context(), query, args...)
+	if err != nil {
+		s.Logger.Error("failed to list media image groups", "error", err)
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to list media image groups")
+		return
+	}
+	defer rows.Close()
+
+	groups := make([]MediaImageGroup, 0)
+	for rows.Next() {
+		var g MediaImageGroup
+		var previewRaw []byte
+		if err := rows.Scan(
+			&g.PlatformCode, &g.Author, &g.AuthorURL, &g.AuthorID, &g.AuthorAvatar, &g.AvatarMediaID,
+			&g.ImageCount, &g.TotalSizeBytes, &g.LatestCreatedAt, &previewRaw,
+		); err != nil {
+			s.Logger.Error("failed to scan media image group row", "error", err)
+			response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to read media image groups")
+			return
+		}
+		g.GroupKey = g.PlatformCode + "::" + strings.ToLower(g.Author)
+		g.PreviewItems = make([]MediaImageGroupPreview, 0)
+		if len(previewRaw) > 0 {
+			_ = json.Unmarshal(previewRaw, &g.PreviewItems)
+		}
+		groups = append(groups, g)
+	}
+	if err := rows.Err(); err != nil {
+		s.Logger.Error("failed iterating media image group rows", "error", err)
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to read media image groups")
+		return
+	}
+	response.Paginated(w, groups, page, pageSize, total)
+}
+
+// DeleteMediaImageGroup deletes all image files belonging to a single
+// (platform_code, author) streamer group, freeing local files and quota.
+func (s *Server) DeleteMediaImageGroup(w http.ResponseWriter, r *http.Request) {
+	uid := middleware.UserIDFromContext(r.Context())
+	var req struct {
+		PlatformCode string `json:"platform_code"`
+		Author       string `json:"author"`
+		Unassigned   bool   `json:"unassigned"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid json payload")
+		return
+	}
+	platformCode := strings.ToLower(strings.TrimSpace(req.PlatformCode))
+	author := strings.TrimSpace(req.Author)
+	if !req.Unassigned && author == "" {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "author or unassigned=true is required")
+		return
+	}
+
+	where := `WHERE mf.user_id = $1::uuid AND mf.media_type = 'image' AND LOWER(COALESCE(NULLIF(mf.platform_code, ''), NULLIF(lr.platform_code, ''), '')) = $2`
+	args := []any{uid, platformCode}
+	if req.Unassigned {
+		where += ` AND COALESCE(NULLIF(mf.metadata->>'author', ''), NULLIF(pt.result_summary->>'author', ''), NULLIF(lr.streamer_name, ''), '') = ''`
+	} else {
+		where += ` AND LOWER(COALESCE(NULLIF(mf.metadata->>'author', ''), NULLIF(pt.result_summary->>'author', ''), NULLIF(lr.streamer_name, ''), '')) = LOWER($3)`
+		args = append(args, author)
+	}
+
+	rows, err := s.DB.Pool.Query(r.Context(), `
+		SELECT mf.id::text
+		FROM media_files mf
+		LEFT JOIN parse_tasks pt ON mf.source_type = 'download' AND pt.id = mf.source_task_id
+		LEFT JOIN recording_sessions rs ON mf.source_type IN ('recording', 'recording_snapshot') AND rs.id = mf.source_task_id
+		LEFT JOIN live_rooms lr ON lr.id = rs.live_room_id
+		`+where, args...)
+	if err != nil {
+		s.Logger.Error("failed to query media image group for deletion", "error", err)
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to load media image group")
+		return
+	}
+	ids := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			rows.Close()
+			response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to read media image group")
+			return
+		}
+		ids = append(ids, id)
+	}
+	if iterErr := rows.Err(); iterErr != nil {
+		rows.Close()
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to read media image group")
+		return
+	}
+	rows.Close()
+
+	deleted := 0
+	var freedBytes int64
+	for _, id := range ids {
+		sz, found, delErr := s.deleteMediaFileWithStorage(r, uid, id)
+		if found && delErr == nil {
+			freedBytes += sz
+			deleted++
+		} else if delErr != nil {
+			s.Logger.Error("group delete failed to remove media file", "media_id", id, "error", delErr)
+		}
+	}
+	if deleted > 0 {
+		_ = s.Queue.PublishEvent(r.Context(), queue.TaskEvent{
+			UserID:    uid,
+			TaskType:  "media",
+			EventType: "batch_deleted",
+			Status:    "deleted",
+		})
+	}
+	response.OK(w, map[string]any{"deleted_count": deleted, "freed_bytes": freedBytes})
+}
+
 func (s *Server) StreamMediaFile(w http.ResponseWriter, r *http.Request) {
 	uid := middleware.UserIDFromContext(r.Context())
 	id := r.PathValue("id")
@@ -156,11 +434,12 @@ func (s *Server) StreamMediaFile(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid media file id")
 		return
 	}
-	var storagePath, fileName, mimeType, uploadStatus string
+	var storagePath, fileName, mimeType, uploadStatus, mediaType, sourceType, coverPath string
 	var metadata json.RawMessage
 	err := s.DB.Pool.QueryRow(r.Context(), `
-		SELECT storage_path, file_name, COALESCE(mime_type, ''), upload_status, metadata FROM media_files WHERE id = $1::uuid AND user_id = $2::uuid
-	`, id, uid).Scan(&storagePath, &fileName, &mimeType, &uploadStatus, &metadata)
+		SELECT storage_path, file_name, COALESCE(mime_type, ''), upload_status, media_type, source_type, COALESCE(cover_path, ''), metadata
+		FROM media_files WHERE id = $1::uuid AND user_id = $2::uuid
+	`, id, uid).Scan(&storagePath, &fileName, &mimeType, &uploadStatus, &mediaType, &sourceType, &coverPath, &metadata)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			response.Error(w, http.StatusNotFound, response.CodeNotFound, "media file not found")
@@ -213,6 +492,26 @@ func (s *Server) StreamMediaFile(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, redirectURL, http.StatusFound)
 			return
 		}
+		// When a recording snapshot was synced to OpenList and the local full-res
+		// file removed, fall back to its local preview copy so in-app gallery
+		// preview continues to work seamlessly.
+		if mediaType == "image" && sourceType == "recording_snapshot" && coverPath != "" {
+			if absCover, cErr := s.Storage.ResolvePath(coverPath); cErr == nil {
+				if cInfo, cStatErr := os.Stat(absCover); cStatErr == nil && !cInfo.IsDir() {
+					coverCT, coverInline := coverContentType(absCover)
+					w.Header().Set("X-Content-Type-Options", "nosniff")
+					w.Header().Set("Content-Type", coverCT)
+					if !coverInline {
+						w.Header().Set("Content-Disposition", "attachment")
+					} else {
+						w.Header().Set("Content-Disposition", cd)
+						w.Header().Set("Cache-Control", "private, max-age=3600")
+					}
+					http.ServeFile(w, r, absCover)
+					return
+				}
+			}
+		}
 		response.Error(w, http.StatusNotFound, response.CodeNotFound, localFileMissingMessage(uploadStatus, metadata))
 		return
 	}
@@ -232,11 +531,12 @@ func (s *Server) DownloadMediaFile(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid media file id")
 		return
 	}
-	var storagePath, fileName, uploadStatus string
+	var storagePath, fileName, uploadStatus, mediaType, sourceType, coverPath string
 	var metadata json.RawMessage
 	err := s.DB.Pool.QueryRow(r.Context(), `
-		SELECT storage_path, file_name, upload_status, metadata FROM media_files WHERE id = $1::uuid AND user_id = $2::uuid
-	`, id, uid).Scan(&storagePath, &fileName, &uploadStatus, &metadata)
+		SELECT storage_path, file_name, upload_status, media_type, source_type, COALESCE(cover_path, ''), metadata
+		FROM media_files WHERE id = $1::uuid AND user_id = $2::uuid
+	`, id, uid).Scan(&storagePath, &fileName, &uploadStatus, &mediaType, &sourceType, &coverPath, &metadata)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			response.Error(w, http.StatusNotFound, response.CodeNotFound, "media file not found")
@@ -265,6 +565,17 @@ func (s *Server) DownloadMediaFile(w http.ResponseWriter, r *http.Request) {
 		if redirectURL := s.resolveRemoteMediaRedirect(r.Context(), uid, uploadStatus, metadata, cd, "application/octet-stream"); redirectURL != "" {
 			http.Redirect(w, r, redirectURL, http.StatusFound)
 			return
+		}
+		if mediaType == "image" && sourceType == "recording_snapshot" && coverPath != "" {
+			if absCover, cErr := s.Storage.ResolvePath(coverPath); cErr == nil {
+				if cInfo, cStatErr := os.Stat(absCover); cStatErr == nil && !cInfo.IsDir() {
+					w.Header().Set("X-Content-Type-Options", "nosniff")
+					w.Header().Set("Content-Type", "application/octet-stream")
+					w.Header().Set("Content-Disposition", cd)
+					http.ServeFile(w, r, absCover)
+					return
+				}
+			}
 		}
 		response.Error(w, http.StatusNotFound, response.CodeNotFound, localFileMissingMessage(uploadStatus, metadata))
 		return
@@ -305,7 +616,7 @@ func (s *Server) ServeMediaAvatar(w http.ResponseWriter, r *http.Request) {
 		       COALESCE(mf.platform_code, lr.platform_code, '')
 		FROM media_files mf
 		LEFT JOIN parse_tasks pt ON mf.source_type = 'download' AND pt.id = mf.source_task_id
-		LEFT JOIN recording_sessions rs ON mf.source_type = 'recording' AND rs.id = mf.source_task_id
+		LEFT JOIN recording_sessions rs ON mf.source_type IN ('recording', 'recording_snapshot') AND rs.id = mf.source_task_id
 		LEFT JOIN live_rooms lr ON lr.id = rs.live_room_id
 		WHERE mf.id = $1::uuid AND mf.user_id = $2::uuid
 	`, id, uid).Scan(&avatarURL, &platformCode)
@@ -600,10 +911,11 @@ func (s *Server) InternalRegisterMediaFile(w http.ResponseWriter, r *http.Reques
 		FileExt         *string  `json:"file_ext"`
 		FileSizeBytes   int64    `json:"file_size_bytes"`
 		SHA256Hash      *string  `json:"sha256_hash"`
-		Width           *int     `json:"width"`
-		Height          *int     `json:"height"`
-		DurationSeconds *float64 `json:"duration_seconds"`
-		IntegrityStatus string   `json:"integrity_status"`
+		Width           *int           `json:"width"`
+		Height          *int           `json:"height"`
+		DurationSeconds *float64       `json:"duration_seconds"`
+		IntegrityStatus string         `json:"integrity_status"`
+		Metadata        map[string]any `json:"metadata"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.StoragePath == "" {
 		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid media registration payload")
@@ -639,7 +951,7 @@ func (s *Server) InternalRegisterMediaFile(w http.ResponseWriter, r *http.Reques
 	}
 	req.SourceType = strings.ToLower(strings.TrimSpace(req.SourceType))
 	switch req.SourceType {
-	case "download", "recording", "cover", "subtitle":
+	case "download", "recording", "recording_snapshot", "cover", "subtitle":
 	default:
 		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid source_type")
 		return
@@ -696,7 +1008,7 @@ func (s *Server) InternalRegisterMediaFile(w http.ResponseWriter, r *http.Reques
 	default:
 		req.IntegrityStatus = "verified"
 	}
-	if req.SourceType == "recording" && req.SourceTaskID != nil && *req.SourceTaskID != "" {
+	if (req.SourceType == "recording" || req.SourceType == "recording_snapshot") && req.SourceTaskID != nil && *req.SourceTaskID != "" {
 		var exists int
 		if err := s.DB.Pool.QueryRow(r.Context(), `
 			SELECT 1 FROM recording_sessions WHERE id = $1::uuid AND user_id = $2::uuid
@@ -707,6 +1019,39 @@ func (s *Server) InternalRegisterMediaFile(w http.ResponseWriter, r *http.Reques
 			}
 			response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to verify recording session")
 			return
+		}
+	}
+	metaJSON := "{}"
+	if len(req.Metadata) > 0 {
+		cleanMeta := map[string]any{}
+		for _, k := range []struct {
+			key string
+			max int
+		}{
+			{"author", 200},
+			{"author_url", 1024},
+			{"author_id", 128},
+			{"author_avatar", 1024},
+			{"recording_session_id", 64},
+		} {
+			if rawVal, ok := req.Metadata[k.key].(string); ok {
+				if trimmed := truncateRunes(strings.TrimSpace(rawVal), k.max); trimmed != "" {
+					cleanMeta[k.key] = trimmed
+				}
+			}
+		}
+		for _, numKey := range []string{"snapshot_index", "snapshot_total"} {
+			if rawNum, ok := req.Metadata[numKey].(float64); ok && !math.IsNaN(rawNum) && !math.IsInf(rawNum, 0) && rawNum >= 0 && rawNum <= 10000 {
+				cleanMeta[numKey] = int(rawNum)
+			}
+		}
+		if rawSec, ok := req.Metadata["captured_at_seconds"].(float64); ok && !math.IsNaN(rawSec) && !math.IsInf(rawSec, 0) && rawSec >= 0 {
+			cleanMeta["captured_at_seconds"] = math.Round(rawSec*10) / 10
+		}
+		if len(cleanMeta) > 0 {
+			if b, mErr := json.Marshal(cleanMeta); mErr == nil {
+				metaJSON = string(b)
+			}
 		}
 	}
 	tx, err := s.DB.Pool.Begin(r.Context())
@@ -743,15 +1088,15 @@ func (s *Server) InternalRegisterMediaFile(w http.ResponseWriter, r *http.Reques
 		INSERT INTO media_files (
 			user_id, media_type, source_type, source_task_id, platform_code, source_url,
 			title, file_name, storage_backend, storage_path, cover_path, mime_type, file_ext,
-			file_size_bytes, sha256_hash, width, height, duration_seconds, integrity_status
+			file_size_bytes, sha256_hash, width, height, duration_seconds, integrity_status, metadata
 		) VALUES (
 			$1::uuid, $2, $3, $4::uuid, $5, $6,
 			$7, $8, 'local', $9, $10, $11, $12,
-			$13, $14, $15, $16, $17, $18
+			$13, $14, $15, $16, $17, $18, $19::jsonb
 		) RETURNING id::text
 	`, req.UserID, req.MediaType, req.SourceType, req.SourceTaskID, req.PlatformCode, req.SourceURL,
 		req.Title, req.FileName, req.StoragePath, req.CoverPath, req.MimeType, req.FileExt,
-		req.FileSizeBytes, req.SHA256Hash, req.Width, req.Height, req.DurationSeconds, req.IntegrityStatus).Scan(&id)
+		req.FileSizeBytes, req.SHA256Hash, req.Width, req.Height, req.DurationSeconds, req.IntegrityStatus, metaJSON).Scan(&id)
 	if err != nil {
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to register media file")
 		return
@@ -764,10 +1109,10 @@ func (s *Server) InternalRegisterMediaFile(w http.ResponseWriter, r *http.Reques
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to commit media registration")
 		return
 	}
-	// Recordings and downloads auto-upload when the user selected a remote
-	// storage backend (R2, S3, or OpenList); purely asynchronous and never
-	// blocks registration.
-	if req.SourceType == "recording" || req.SourceType == "download" {
+	// Recordings, downloads, and recording snapshots auto-upload when the user
+	// selected a remote storage backend (R2, S3, or OpenList); purely
+	// asynchronous and never blocks registration.
+	if req.SourceType == "recording" || req.SourceType == "download" || req.SourceType == "recording_snapshot" {
 		go s.maybeAutoUploadMedia(req.UserID, id)
 	}
 	_ = s.Queue.PublishEvent(r.Context(), queue.TaskEvent{
@@ -864,7 +1209,7 @@ func (s *Server) ListUnifiedTasks(w http.ResponseWriter, r *http.Request) {
 			           ELSE NULL
 			       END AS avatar_proxy_path
 			FROM media_files mf
-			LEFT JOIN recording_sessions rs_up ON mf.source_type = 'recording' AND rs_up.id = mf.source_task_id
+			LEFT JOIN recording_sessions rs_up ON mf.source_type IN ('recording', 'recording_snapshot') AND rs_up.id = mf.source_task_id
 			LEFT JOIN LATERAL (
 				SELECT lr.id, lr.streamer_name, lr.room_url, lr.room_id, lr.avatar_url
 				FROM live_rooms lr
@@ -872,7 +1217,7 @@ func (s *Server) ListUnifiedTasks(w http.ResponseWriter, r *http.Request) {
 				  AND (
 				      (rs_up.live_room_id IS NOT NULL AND lr.id = rs_up.live_room_id)
 				      OR (
-				          mf.source_type = 'recording'
+				          mf.source_type IN ('recording', 'recording_snapshot')
 				          AND lr.platform_code = mf.platform_code
 				          AND LOWER(COALESCE(lr.streamer_name, '')) = LOWER(COALESCE(NULLIF(mf.metadata->>'author', ''), mf.title, ''))
 				      )
@@ -883,6 +1228,7 @@ func (s *Server) ListUnifiedTasks(w http.ResponseWriter, r *http.Request) {
 			WHERE mf.user_id = $1::uuid AND mf.upload_status IN ('uploading', 'synced', 'upload_failed')
 			  AND COALESCE(mf.metadata->'upload'->>'cleared', 'false') <> 'true'
 			  AND COALESCE(mf.metadata->'openlist'->>'cleared', 'false') <> 'true'
+			  AND (mf.source_type <> 'recording_snapshot' OR mf.upload_status IN ('uploading', 'upload_failed'))
 		) t
 		ORDER BY (status::text IN ('running', 'queued', 'retrying', 'pending')) DESC, created_at DESC
 	`, uid)

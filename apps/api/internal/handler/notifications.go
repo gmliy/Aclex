@@ -133,7 +133,7 @@ func (s *Server) lookupMediaNotifyInfo(ctx context.Context, uid, mediaID string)
 		       NULLIF(mf.metadata->>'author', ''),
 		       lr.streamer_name
 		FROM media_files mf
-		LEFT JOIN recording_sessions rs ON mf.source_type = 'recording' AND rs.id = mf.source_task_id
+		LEFT JOIN recording_sessions rs ON mf.source_type IN ('recording', 'recording_snapshot') AND rs.id = mf.source_task_id
 		LEFT JOIN live_rooms lr ON lr.id = rs.live_room_id
 		WHERE mf.id = $1::uuid AND mf.user_id = $2::uuid
 	`, mediaID, uid).Scan(&title, &fName, &sType, &pCode, &fileSize, &dur, &author, &recStreamer)
@@ -187,6 +187,11 @@ func (s *Server) notifyMediaUploadCompleted(uid, mediaID, provider, remotePath s
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		name, platform, sourceType, fileName, dur, size := s.lookupMediaNotifyInfo(ctx, uid, mediaID)
+		// Recording snapshots auto-upload alongside the recording; skip per-snapshot
+		// Telegram completion notifications to avoid spamming 6 alerts per recording.
+		if sourceType == "recording_snapshot" {
+			return
+		}
 		s.Notifier.NotifyUploadCompleted(uid, notify.UploadCompletedEvent{
 			StreamerName:    name,
 			PlatformCode:    platform,

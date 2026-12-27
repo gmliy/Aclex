@@ -127,6 +127,8 @@ func main() {
 
 	// Media Library
 	handleAuth("GET /api/v1/media", srv.ListMediaFiles)
+	handleAuth("GET /api/v1/media/image-groups", srv.ListMediaImageGroups)
+	handleAuth("POST /api/v1/media/image-groups/delete", srv.DeleteMediaImageGroup)
 	handleAuth("GET /api/v1/media/{id}/stream", srv.StreamMediaFile)
 	handleAuth("GET /api/v1/media/{id}/download", srv.DownloadMediaFile)
 	handleAuth("GET /api/v1/media/{id}/cover", srv.ServeMediaCover)
@@ -141,6 +143,7 @@ func main() {
 	// OpenList & Remote Storage
 	handleAuth("GET /api/v1/openlist/dirs", srv.ListOpenListDirs)
 	handleAuth("POST /api/v1/storage/test", srv.TestStorageConnection)
+	handleAuth("POST /api/v1/settings/ai-snapshot/test", srv.TestAISnapshotConfig)
 
 	// Notifications (Telegram)
 	handleAuth("POST /api/v1/notifications/telegram/test", srv.TestTelegramNotification)
@@ -162,6 +165,7 @@ func main() {
 	mux.Handle("PATCH /api/v1/internal/parse-tasks/{id}", internalWrap(http.HandlerFunc(srv.InternalUpdateParseTask)))
 	mux.Handle("POST /api/v1/internal/media", internalWrap(http.HandlerFunc(srv.InternalRegisterMediaFile)))
 	mux.Handle("GET /api/v1/internal/credentials", internalWrap(http.HandlerFunc(srv.InternalGetPlatformCredential)))
+	mux.Handle("GET /api/v1/internal/live-rooms/{id}/recording-active", internalWrap(http.HandlerFunc(srv.InternalCheckLiveRoomRecordingActive)))
 	mux.Handle("PATCH /api/v1/internal/live-rooms/{id}/status", internalWrap(http.HandlerFunc(srv.InternalUpdateLiveRoomStatus)))
 	mux.Handle("GET /api/v1/internal/recordings/{id}/meta", internalWrap(http.HandlerFunc(srv.InternalGetRecordingMeta)))
 	mux.Handle("PATCH /api/v1/internal/recordings/{id}", internalWrap(http.HandlerFunc(srv.InternalUpdateRecording)))

@@ -489,7 +489,15 @@ func (s *Server) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 		StorageDeleteLocal         bool            `json:"storage_delete_local"`
 		WebhookURL                 *string         `json:"webhook_url,omitempty"`
 		RecordingSegmentMinutes    int             `json:"recording_segment_minutes"`
+		RecordingSplitMinutes      int             `json:"recording_split_minutes"`
 		MaxRecordingMinutes        int             `json:"max_recording_minutes"`
+		RecordingSnapshotCount     int             `json:"recording_snapshot_count"`
+		AISnapshotEnabled          bool            `json:"ai_snapshot_enabled"`
+		AISnapshotAPIBase          string          `json:"ai_snapshot_api_base"`
+		AISnapshotModel            string          `json:"ai_snapshot_model"`
+		AISnapshotPrompt           string          `json:"ai_snapshot_prompt"`
+		AISnapshotHasAPIKey        bool            `json:"ai_snapshot_has_api_key"`
+		AISnapshotConfigured       bool            `json:"ai_snapshot_configured"`
 		ParserConcurrency          int             `json:"parser_concurrency"`
 		MediaWorkerConcurrency     int             `json:"media_worker_concurrency"`
 		S3Endpoint                 string          `json:"s3_endpoint"`
@@ -560,7 +568,9 @@ func (s *Server) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp.RecordingSegmentMinutes = 30
+	resp.RecordingSplitMinutes = 0
 	resp.MaxRecordingMinutes = 0
+	resp.RecordingSnapshotCount = 6
 	resp.ParserConcurrency = 0
 	resp.MediaWorkerConcurrency = 2
 	var prefs map[string]any
@@ -569,8 +579,14 @@ func (s *Server) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 			if v, ok := prefs["recording_segment_minutes"].(float64); ok && int(v) >= 1 && int(v) <= 1440 {
 				resp.RecordingSegmentMinutes = int(v)
 			}
+			if v, ok := prefs["recording_split_minutes"].(float64); ok && int(v) >= 0 && int(v) <= 1440 {
+				resp.RecordingSplitMinutes = int(v)
+			}
 			if v, ok := prefs["max_recording_minutes"].(float64); ok && int(v) >= 0 && int(v) <= 1440 {
 				resp.MaxRecordingMinutes = int(v)
+			}
+			if v, ok := prefs["recording_snapshot_count"].(float64); ok && int(v) >= 0 {
+				resp.RecordingSnapshotCount = int(v)
 			}
 			if v, ok := prefs["parser_concurrency"].(float64); ok && int(v) >= 0 && int(v) <= 100 {
 				resp.ParserConcurrency = int(v)
@@ -636,6 +652,14 @@ func (s *Server) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	resp.OpenListConfigured = strings.TrimSpace(resp.OpenListUsername) != "" && resp.OpenListHasPassword
 
+	aiSnapCfg := parseAISnapshotConfig(prefs, "")
+	resp.AISnapshotEnabled = aiSnapCfg.Enabled
+	resp.AISnapshotAPIBase = aiSnapCfg.APIBase
+	resp.AISnapshotModel = aiSnapCfg.Model
+	resp.AISnapshotPrompt = aiSnapCfg.Prompt
+	resp.AISnapshotHasAPIKey = aiSnapCfg.HasAPIKey
+	resp.AISnapshotConfigured = aiSnapCfg.configured()
+
 	tgCfg := notify.ParseConfig(prefs, s.Cfg.CredentialEncryptionKey)
 	resp.TelegramEnabled = tgCfg.Enabled
 	resp.TelegramHasBotToken = tgCfg.HasBotToken
@@ -680,7 +704,15 @@ type updateUserSettingsRequest struct {
 	StorageDeleteLocal         *bool   `json:"storage_delete_local"`
 	WebhookURL                 *string `json:"webhook_url"`
 	RecordingSegmentMinutes    *int    `json:"recording_segment_minutes"`
+	RecordingSplitMinutes      *int    `json:"recording_split_minutes"`
 	MaxRecordingMinutes        *int    `json:"max_recording_minutes"`
+	RecordingSnapshotCount     *int    `json:"recording_snapshot_count"`
+	AISnapshotEnabled          *bool   `json:"ai_snapshot_enabled"`
+	AISnapshotAPIBase          *string `json:"ai_snapshot_api_base"`
+	AISnapshotModel            *string `json:"ai_snapshot_model"`
+	AISnapshotPrompt           *string `json:"ai_snapshot_prompt"`
+	AISnapshotAPIKey           *string `json:"ai_snapshot_api_key"`
+	AISnapshotClearAPIKey      *bool   `json:"ai_snapshot_clear_api_key"`
 	ParserConcurrency          *int    `json:"parser_concurrency"`
 	MediaWorkerConcurrency     *int    `json:"media_worker_concurrency"`
 	S3Endpoint                 *string `json:"s3_endpoint"`
@@ -912,6 +944,7 @@ func (s *Server) UpdateUserSettings(w http.ResponseWriter, r *http.Request) {
 		{req.R2Region, 256}, {req.R2Bucket, 256}, {req.R2AccessKey, 256}, {req.R2SecretKey, 1024},
 		{req.OpenListUsername, 255}, {req.OpenListPassword, 1024}, {req.OpenListDefaultDir, 1024},
 		{req.TelegramBotToken, 512}, {req.TelegramChatID, 128}, {req.TelegramThreadID, 32}, {req.TelegramAPIBase, 512},
+		{req.AISnapshotAPIBase, 512}, {req.AISnapshotModel, 200}, {req.AISnapshotAPIKey, 512}, {req.AISnapshotPrompt, 1000},
 		{req.TGDailySummaryTime, 16}, {req.TGTimezone, 64},
 	} {
 		if f.v != nil && utf8.RuneCountInString(*f.v) > f.max {
@@ -964,6 +997,53 @@ func (s *Server) UpdateUserSettings(w http.ResponseWriter, r *http.Request) {
 	prefsMap := map[string]any{
 		"recording_segment_minutes": segMinutes,
 		"max_recording_minutes":     maxRecMinutes,
+	}
+	if req.RecordingSplitMinutes != nil {
+		splitMinutes := *req.RecordingSplitMinutes
+		if splitMinutes < 0 {
+			splitMinutes = 0
+		} else if splitMinutes > 1440 {
+			splitMinutes = 1440
+		}
+		prefsMap["recording_split_minutes"] = splitMinutes
+	}
+	if req.RecordingSnapshotCount != nil {
+		snapCount := *req.RecordingSnapshotCount
+		if snapCount < 0 {
+			snapCount = 0
+		}
+		prefsMap["recording_snapshot_count"] = snapCount
+	}
+	if req.AISnapshotEnabled != nil {
+		prefsMap["ai_snapshot_enabled"] = *req.AISnapshotEnabled
+	}
+	if req.AISnapshotAPIBase != nil {
+		cleanedBase, verr := validateAISnapshotAPIBase(r.Context(), *req.AISnapshotAPIBase, s.Cfg.AllowPrivateNetworkURLs)
+		if verr != nil {
+			response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, verr.Error())
+			return
+		}
+		prefsMap["ai_snapshot_api_base"] = cleanedBase
+	}
+	if req.AISnapshotModel != nil {
+		model := strings.TrimSpace(*req.AISnapshotModel)
+		if model == "" {
+			model = defaultAISnapshotModel
+		}
+		prefsMap["ai_snapshot_model"] = model
+	}
+	if req.AISnapshotPrompt != nil {
+		prefsMap["ai_snapshot_prompt"] = truncateRunes(strings.TrimSpace(*req.AISnapshotPrompt), 1000)
+	}
+	if req.AISnapshotClearAPIKey != nil && *req.AISnapshotClearAPIKey {
+		prefsMap["ai_snapshot_api_key_enc"] = ""
+	} else if req.AISnapshotAPIKey != nil && strings.TrimSpace(*req.AISnapshotAPIKey) != "" {
+		enc, encErr := notify.EncryptSecret(s.Cfg.CredentialEncryptionKey, strings.TrimSpace(*req.AISnapshotAPIKey))
+		if encErr != nil {
+			response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "AI 视觉模型 API Key 加密失败，请检查服务器加密密钥配置")
+			return
+		}
+		prefsMap["ai_snapshot_api_key_enc"] = enc
 	}
 	if req.StorageDeleteLocal != nil {
 		prefsMap["storage_delete_local"] = *req.StorageDeleteLocal

@@ -111,6 +111,8 @@ func sanitizePreferencesForResponse(raw json.RawMessage) json.RawMessage {
 	delete(prefs, "openlist_password_enc")
 	delete(prefs, "telegram_bot_token")
 	delete(prefs, "telegram_bot_token_enc")
+	delete(prefs, "ai_snapshot_api_key")
+	delete(prefs, "ai_snapshot_api_key_enc")
 	out, err := json.Marshal(prefs)
 	if err != nil {
 		return json.RawMessage(`{}`)

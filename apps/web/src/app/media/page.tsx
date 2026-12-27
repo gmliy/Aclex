@@ -12,6 +12,7 @@ import {
   Folder,
   Image as ImageIcon,
   ImageDown,
+  Images,
   MoreHorizontal,
   Music,
   Play,
@@ -44,6 +45,11 @@ import {
 } from "@/components/ui/primitives";
 import { platformLabel, translateMediaType, useLocale } from "@/components/ui/locale-provider";
 import { MediaPlayerModal, MediaPreviewItem } from "@/components/ui/media-player-modal";
+import {
+  MediaImageGroup,
+  SignedMediaImage,
+  StreamerImageGalleryModal,
+} from "@/components/media/streamer-image-gallery-modal";
 import { useToast } from "@/components/ui/toast-provider";
 import { useViewMode, ViewModeToggle } from "@/components/ui/view-mode-toggle";
 import { AuthorLink } from "@/components/ui/author-link";
@@ -101,24 +107,26 @@ interface MediaFile {
 
 function resolveMediaHeading(
   file: MediaFile
-): { author: string; title: string; isRecording: boolean } {
+): { author: string; title: string; isRecording: boolean; isSnapshot: boolean } {
   const author = (file.metadata?.author || "").trim();
   const rawTitle = (file.title || "").trim();
   const isRecording = file.source_type === "recording" || file.media_type === "recording";
+  const isSnapshot = file.source_type === "recording_snapshot";
 
-  // Live recordings only display the streamer username (no live stream title line).
-  if (isRecording) {
+  // Live recordings and their auto snapshots only display the streamer username.
+  if (isRecording || isSnapshot) {
     return {
       author: author || rawTitle,
       title: "",
-      isRecording: true,
+      isRecording,
+      isSnapshot,
     };
   }
 
   const isSameAsAuthor = Boolean(rawTitle && author && rawTitle.toLowerCase() === author.toLowerCase());
   const title = isSameAsAuthor ? "" : rawTitle || (!author ? file.file_name : "");
 
-  return { author, title, isRecording: false };
+  return { author, title, isRecording: false, isSnapshot: false };
 }
 
 function MediaIdentityBlock({
@@ -140,10 +148,12 @@ function MediaIdentityBlock({
   retryingId?: string | null;
   cancelingId?: string | null;
 }) {
-  const { author, title, isRecording } = resolveMediaHeading(file);
+  const { author, title, isRecording, isSnapshot } = resolveMediaHeading(file);
   const showBadges = layout !== "table";
   const typeLabel = isRecording
     ? t("直播录制", "Recording")
+    : isSnapshot
+    ? t("录播截图", "Live Snapshot")
     : translateMediaType(file.media_type, locale);
 
   return (
@@ -242,12 +252,14 @@ const downloadButtonClass =
 function MediaCoverThumb({
   mediaId,
   title,
+  action = "cover",
   className,
   onClick,
   ariaLabel,
 }: {
   mediaId: string;
   title: string;
+  action?: "cover" | "stream";
   className: string;
   onClick: () => void;
   ariaLabel: string;
@@ -258,7 +270,7 @@ function MediaCoverThumb({
   useEffect(() => {
     let active = true;
     setFailed(false);
-    buildSignedMediaUrl(mediaId, "cover")
+    buildSignedMediaUrl(mediaId, action)
       .then((url) => {
         if (active) setSrc(url);
       })
@@ -268,7 +280,7 @@ function MediaCoverThumb({
     return () => {
       active = false;
     };
-  }, [mediaId]);
+  }, [mediaId, action]);
 
   if (failed || !src) return null;
 
@@ -923,6 +935,98 @@ function OpenListUploadDialog({
   );
 }
 
+function StreamerAlbumCollage({
+  group,
+  t,
+}: {
+  group: MediaImageGroup;
+  t: Translate;
+}) {
+  const previews = group.preview_items.slice(0, 4);
+
+  return (
+    <div className="relative aspect-[4/3] w-full overflow-hidden bg-bg-secondary">
+      {previews.length === 0 ? (
+        <div className="flex h-full w-full items-center justify-center text-fg-muted/60">
+          <ImageIcon className="h-9 w-9" aria-hidden="true" />
+        </div>
+      ) : previews.length === 1 ? (
+        <SignedMediaImage
+          mediaId={previews[0].id}
+          preferAction={previews[0].cover_path ? "cover" : "stream"}
+          fallbackAction="stream"
+          alt={group.author || previews[0].file_name}
+          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+        />
+      ) : previews.length === 2 ? (
+        <div className="grid h-full w-full grid-cols-2 gap-0.5 bg-bg-elevated">
+          {previews.map((item) => (
+            <div key={item.id} className="relative h-full w-full overflow-hidden bg-bg-secondary">
+              <SignedMediaImage
+                mediaId={item.id}
+                preferAction={item.cover_path ? "cover" : "stream"}
+                fallbackAction="stream"
+                alt={item.file_name}
+                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+              />
+            </div>
+          ))}
+        </div>
+      ) : previews.length === 3 ? (
+        <div className="grid h-full w-full grid-cols-2 gap-0.5 bg-bg-elevated">
+          <div className="relative h-full w-full overflow-hidden bg-bg-secondary">
+            <SignedMediaImage
+              mediaId={previews[0].id}
+              preferAction={previews[0].cover_path ? "cover" : "stream"}
+              fallbackAction="stream"
+              alt={previews[0].file_name}
+              className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+            />
+          </div>
+          <div className="grid h-full w-full grid-rows-2 gap-0.5">
+            {previews.slice(1, 3).map((item) => (
+              <div key={item.id} className="relative h-full w-full overflow-hidden bg-bg-secondary">
+                <SignedMediaImage
+                  mediaId={item.id}
+                  preferAction={item.cover_path ? "cover" : "stream"}
+                  fallbackAction="stream"
+                  alt={item.file_name}
+                  className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : (
+        <div className="grid h-full w-full grid-cols-2 grid-rows-2 gap-0.5 bg-bg-elevated">
+          {previews.map((item) => (
+            <div key={item.id} className="relative h-full w-full overflow-hidden bg-bg-secondary">
+              <SignedMediaImage
+                mediaId={item.id}
+                preferAction={item.cover_path ? "cover" : "stream"}
+                fallbackAction="stream"
+                alt={item.file_name}
+                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+              />
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/55 via-transparent to-transparent opacity-80 group-hover:opacity-95 transition-opacity" />
+      <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1 rounded-full bg-black/75 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-sm tabular-nums">
+          <Images className="h-3 w-3" aria-hidden="true" />
+          {t(`${group.image_count} 张`, `${group.image_count}`)}
+        </span>
+        <span className="rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-mono font-medium text-white tabular-nums">
+          {formatBytes(group.total_size_bytes)}
+        </span>
+      </div>
+    </div>
+  );
+}
+
 function MediaGridCover({
   file,
   onClick,
@@ -934,15 +1038,18 @@ function MediaGridCover({
 }) {
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const isImage = file.media_type === "image" || file.media_type === "cover";
+  const isAudio = file.media_type === "audio";
 
   useEffect(() => {
-    if (!file.cover_path) {
+    const action: "cover" | "stream" | null = file.cover_path ? "cover" : isImage ? "stream" : null;
+    if (!action) {
       setSrc(null);
       return;
     }
     let active = true;
     setFailed(false);
-    buildSignedMediaUrl(file.id, "cover")
+    buildSignedMediaUrl(file.id, action)
       .then((url) => {
         if (active) setSrc(url);
       })
@@ -952,10 +1059,7 @@ function MediaGridCover({
     return () => {
       active = false;
     };
-  }, [file.id, file.cover_path]);
-
-  const isImage = file.media_type === "image" || file.media_type === "cover";
-  const isAudio = file.media_type === "audio";
+  }, [file.id, file.cover_path, isImage]);
 
   return (
     <button
@@ -1015,7 +1119,12 @@ export default function MediaLibraryPage() {
   tRef.current = t;
 
   const [viewMode, setViewMode] = useViewMode("media", "list");
+  const [imageGrouping, setImageGrouping] = useState<"grouped" | "flat">("grouped");
   const [files, setFiles] = useState<MediaFile[]>([]);
+  const [imageGroups, setImageGroups] = useState<MediaImageGroup[]>([]);
+  const [activeImageGroup, setActiveImageGroup] = useState<MediaImageGroup | null>(null);
+  const [deleteGroupTarget, setDeleteGroupTarget] = useState<MediaImageGroup | null>(null);
+  const [deletingGroup, setDeletingGroup] = useState(false);
   const [loading, setLoading] = useState(true);
   const [mediaType, setMediaType] = useState("");
   const [platform, setPlatform] = useState("");
@@ -1136,6 +1245,8 @@ export default function MediaLibraryPage() {
     return () => clearTimeout(timer);
   }, [query]);
 
+  const isImageGroupedMode = mediaType === "image" && imageGrouping === "grouped" && !locateFileId;
+
   const load = useCallback(async (silent = false) => {
     if (silent && inFlightRef.current) return;
     if (!silent) {
@@ -1150,6 +1261,43 @@ export default function MediaLibraryPage() {
       setError(null);
     }
     const params = new URLSearchParams();
+    if (isImageGroupedMode) {
+      if (platform) params.set("platform_code", platform);
+      if (debouncedQuery.trim()) params.set("q", debouncedQuery.trim());
+      if (sort) params.set("sort", sort);
+      params.set("page", String(page));
+      try {
+        const res = await apiFetch<MediaImageGroup[]>(`/api/v1/media/image-groups?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        const groups = res.data || [];
+        setImageGroups(groups);
+        setFiles([]);
+        setSelectedIds(new Set());
+        setTotalPages(res.meta?.total_pages || 1);
+        setTotal(res.meta?.total || 0);
+        setActiveImageGroup((curr) => {
+          if (!curr) return null;
+          const updated = groups.find((g) => g.group_key === curr.group_key);
+          return updated || curr;
+        });
+      } catch (e) {
+        if (e instanceof Error && e.name === "AbortError") return;
+        if (!silent) {
+          setError(e instanceof Error ? e.message : tRef.current("加载主播图片相册失败", "Failed to load streamer image albums"));
+        }
+      } finally {
+        if (abortRef.current === controller) {
+          inFlightRef.current = false;
+        }
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      }
+      return;
+    }
+
     if (locateFileId) {
       params.set("file_id", locateFileId);
     } else {
@@ -1166,6 +1314,7 @@ export default function MediaLibraryPage() {
       if (controller.signal.aborted) return;
       const list = res.data || [];
       setFiles(list);
+      setImageGroups([]);
       if (!silent) {
         setSelectedIds(new Set());
       } else {
@@ -1198,7 +1347,7 @@ export default function MediaLibraryPage() {
         setLoading(false);
       }
     }
-  }, [mediaType, platform, debouncedQuery, sort, page, locateFileId]);
+  }, [mediaType, platform, debouncedQuery, sort, page, locateFileId, isImageGroupedMode]);
 
   const loadRef = useRef(load);
   loadRef.current = load;
@@ -1290,6 +1439,66 @@ export default function MediaLibraryPage() {
       await triggerMediaCoverDownload(file.id, `${file.title || file.id}_cover.jpg`);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : t("下载封面失败", "Failed to download cover"));
+    }
+  };
+
+  const openStreamerSnapshots = (file: MediaFile) => {
+    const author = (file.metadata?.author || file.title || "").trim();
+    const platformCode = (file.platform_code || "").trim().toLowerCase();
+    setActiveImageGroup({
+      group_key: `${platformCode}::${author.toLowerCase()}`,
+      platform_code: platformCode,
+      author,
+      author_url: file.metadata?.author_url || file.source_url || "",
+      author_id: file.metadata?.author_id || "",
+      author_avatar: file.metadata?.author_avatar || "",
+      avatar_media_id: file.metadata?.author_avatar ? file.id : "",
+      image_count: 0,
+      total_size_bytes: 0,
+      latest_created_at: file.created_at,
+      preview_items: [],
+    });
+  };
+
+  const confirmDeleteImageGroup = async () => {
+    if (!deleteGroupTarget || deletingGroup) return;
+    setDeletingGroup(true);
+    try {
+      const target = deleteGroupTarget;
+      const res = await apiFetch<{ deleted_count: number; freed_bytes: number }>(
+        "/api/v1/media/image-groups/delete",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            platform_code: target.platform_code || "",
+            author: target.author || "",
+            unassigned: !target.author,
+          }),
+        }
+      );
+      setDeleteGroupTarget(null);
+      setImageGroups((prev) => prev.filter((g) => g.group_key !== target.group_key));
+      setTotal((n) => Math.max(0, n - 1));
+      if (activeImageGroup?.group_key === target.group_key) {
+        setActiveImageGroup(null);
+      }
+      const count = res.data?.deleted_count ?? target.image_count;
+      const freed = res.data?.freed_bytes ? `（释放 ${formatBytes(res.data.freed_bytes)}）` : "";
+      toast.success(
+        t(
+          `已删除该分组全部 ${count} 张图片${freed}。`,
+          `Deleted all ${count} images in this album${res.data?.freed_bytes ? ` (freed ${formatBytes(res.data.freed_bytes)})` : ""}.`
+        )
+      );
+      if (imageGroups.length <= 1 && page > 1) {
+        setPage(page - 1);
+      } else {
+        void load(true);
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("删除分组失败", "Failed to delete album"));
+    } finally {
+      setDeletingGroup(false);
     }
   };
 
@@ -1421,7 +1630,7 @@ export default function MediaLibraryPage() {
         )}
         actions={
           <>
-            <ViewModeToggle value={viewMode} onChange={setViewMode} />
+            {!isImageGroupedMode && <ViewModeToggle value={viewMode} onChange={setViewMode} />}
             <Button variant="outline" size="sm" onClick={() => load()} disabled={loading}>
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
               {t("刷新", "Refresh")}
@@ -1531,23 +1740,166 @@ export default function MediaLibraryPage() {
       )}
 
       <Card>
-        <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-2 space-y-0">
           <CardTitle>
-            {t(`已存储媒体文件（${total || files.length}）`, `Stored Media Files (${total || files.length})`)}
+            {isImageGroupedMode
+              ? t(`主播图片相册（${total || imageGroups.length}）`, `Streamer Albums (${total || imageGroups.length})`)
+              : t(`已存储媒体文件（${total || files.length}）`, `Stored Media Files (${total || files.length})`)}
           </CardTitle>
-          {files.length > 0 && (
-            <button
-              type="button"
-              onClick={toggleSelectAll}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-fg-secondary hover:text-fg-primary transition-colors"
-            >
-              {allSelected ? <CheckSquare className="h-3.5 w-3.5 text-focus-ring" /> : <Square className="h-3.5 w-3.5" />}
-              {allSelected ? t("取消全选", "Clear") : t("全选本页", "Select all")}
-            </button>
-          )}
+          <div className="flex items-center gap-2.5">
+            {mediaType === "image" && (
+              <div className="inline-flex items-center rounded-lg border border-border-default bg-bg-secondary p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (imageGrouping !== "grouped") {
+                      setImageGrouping("grouped");
+                      setPage(1);
+                    }
+                  }}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 font-medium transition-colors",
+                    imageGrouping === "grouped"
+                      ? "bg-bg-elevated text-fg-primary shadow-sm"
+                      : "text-fg-secondary hover:text-fg-primary"
+                  )}
+                >
+                  {t("按主播分组", "By Streamer")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (imageGrouping !== "flat") {
+                      setImageGrouping("flat");
+                      setPage(1);
+                    }
+                  }}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 font-medium transition-colors",
+                    imageGrouping === "flat"
+                      ? "bg-bg-elevated text-fg-primary shadow-sm"
+                      : "text-fg-secondary hover:text-fg-primary"
+                  )}
+                >
+                  {t("单图列表", "All Photos")}
+                </button>
+              </div>
+            )}
+            {!isImageGroupedMode && files.length > 0 && (
+              <button
+                type="button"
+                onClick={toggleSelectAll}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-fg-secondary hover:text-fg-primary transition-colors"
+              >
+                {allSelected ? <CheckSquare className="h-3.5 w-3.5 text-focus-ring" /> : <Square className="h-3.5 w-3.5" />}
+                {allSelected ? t("取消全选", "Clear") : t("全选本页", "Select all")}
+              </button>
+            )}
+          </div>
         </CardHeader>
         <CardContent className="p-0">
-          {loading && files.length === 0 ? (
+          {isImageGroupedMode ? (
+            loading && imageGroups.length === 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 p-4">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <div key={i} className="overflow-hidden rounded-xl border border-border-default bg-bg-elevated">
+                    <div className="aspect-[4/3] w-full animate-pulse bg-bg-secondary" />
+                    <div className="p-3.5 space-y-2">
+                      <div className="h-4 w-2/3 animate-pulse rounded bg-bg-secondary" />
+                      <div className="h-3 w-1/2 animate-pulse rounded bg-bg-secondary" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : imageGroups.length === 0 ? (
+              <EmptyState
+                title={t("暂无图片", "No images yet")}
+                description={t(
+                  "直播录制完成后自动截取的高清图片会自动按主播聚合显示在这里。",
+                  "HD snapshots captured after live recordings will be grouped by streamer here."
+                )}
+              />
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 p-4">
+                {imageGroups.map((group) => (
+                  <div
+                    key={group.group_key}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setActiveImageGroup(group)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setActiveImageGroup(group);
+                      }
+                    }}
+                    className="group flex flex-col overflow-hidden rounded-xl border border-border-default bg-bg-elevated text-left transition-all duration-150 hover:border-fg-muted/60 hover:shadow-card cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
+                  >
+                    <StreamerAlbumCollage group={group} t={t} />
+                    <div className="flex flex-1 flex-col justify-between gap-2.5 p-3.5">
+                      <div className="space-y-1.5 min-w-0">
+                        <div
+                          className="flex items-center min-w-0"
+                          onClick={(e) => {
+                            if ((e.target as HTMLElement).closest("a")) {
+                              e.stopPropagation();
+                            }
+                          }}
+                        >
+                          {group.author ? (
+                            <AuthorLink
+                              name={group.author}
+                              platformCode={group.platform_code || undefined}
+                              authorUrl={group.author_url}
+                              authorId={group.author_id}
+                              avatarProxyPath={
+                                group.avatar_media_id
+                                  ? `/api/v1/media/${encodeURIComponent(group.avatar_media_id)}/avatar`
+                                  : undefined
+                              }
+                              variant="title"
+                            />
+                          ) : (
+                            <span className="text-sm font-semibold text-fg-primary truncate">
+                              {t("未归类图片", "Uncategorized Images")}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <PlatformBadge code={group.platform_code || undefined} />
+                          <span className="inline-flex items-center rounded-full bg-bg-subtle px-2 py-0.5 text-[10px] font-medium text-fg-secondary">
+                            {t("主播相册", "Album")}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-border-subtle text-[11px] text-fg-muted">
+                        <span className="tabular-nums truncate">{formatDateTime(group.latest_created_at)}</span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="inline-flex items-center gap-1 font-medium text-fg-primary group-hover:underline">
+                            <Eye className="h-3 w-3" aria-hidden="true" />
+                            {t("查看全部", "View All")}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDeleteGroupTarget(group);
+                            }}
+                            aria-label={t(`删除分组 ${group.author || "未归类图片"}`, `Delete album ${group.author || "Uncategorized"}`)}
+                            title={t("删除整组图片", "Delete album")}
+                            className="inline-flex items-center gap-1 rounded-md border border-status-danger-border bg-status-danger-bg px-2 py-1 text-[11px] font-medium text-status-danger hover:opacity-90 transition-opacity"
+                          >
+                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            {t("删除", "Delete")}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          ) : loading && files.length === 0 ? (
             <TableSkeleton rows={5} cols={6} />
           ) : files.length === 0 ? (
             <EmptyState
@@ -1646,7 +1998,17 @@ export default function MediaLibraryPage() {
                           >
                             <Download className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
-                          {f.cover_path && (
+                          {f.media_type === "recording" || f.source_type === "recording" ? (
+                            <button
+                              type="button"
+                              onClick={() => openStreamerSnapshots(f)}
+                              className={downloadButtonClass}
+                              aria-label={t(`查看截图 ${f.title}`, `View snapshots ${f.title}`)}
+                              title={t("查看截图", "View Snapshots")}
+                            >
+                              <Images className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          ) : f.cover_path && f.media_type !== "image" ? (
                             <button
                               type="button"
                               onClick={() => handleDownloadCover(f)}
@@ -1656,7 +2018,7 @@ export default function MediaLibraryPage() {
                             >
                               <ImageDown className="h-3.5 w-3.5" aria-hidden="true" />
                             </button>
-                          )}
+                          ) : null}
                           <Button
                             variant="danger"
                             size="sm"
@@ -1692,10 +2054,11 @@ export default function MediaLibraryPage() {
                         aria-label={t(`选择 ${f.file_name}`, `Select ${f.file_name}`)}
                         className="mt-1 h-4 w-4 shrink-0 rounded accent-focus-ring cursor-pointer"
                       />
-                      {f.cover_path && (
+                      {(f.cover_path || f.media_type === "image") && (
                         <MediaCoverThumb
                           mediaId={f.id}
                           title={f.title}
+                          action={f.cover_path ? "cover" : "stream"}
                           className="w-20 h-14"
                           ariaLabel={t(`播放或预览 ${f.file_name}`, `Play or preview ${f.file_name}`)}
                           onClick={() =>
@@ -1746,7 +2109,7 @@ export default function MediaLibraryPage() {
                       </span>
                       <span>{formatDateTime(f.created_at)}</span>
                     </div>
-                    <div className={`grid gap-2 pt-1 ${f.cover_path ? "grid-cols-2" : "grid-cols-3"}`}>
+                    <div className={`grid gap-2 pt-1 ${(f.media_type === "recording" || f.source_type === "recording" || (f.cover_path && f.media_type !== "image")) ? "grid-cols-2" : "grid-cols-3"}`}>
                       <Button
                         variant="primary"
                         size="sm"
@@ -1776,7 +2139,16 @@ export default function MediaLibraryPage() {
                       >
                         <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t("下载", "Download")}
                       </button>
-                      {f.cover_path && (
+                      {f.media_type === "recording" || f.source_type === "recording" ? (
+                        <button
+                          type="button"
+                          onClick={() => openStreamerSnapshots(f)}
+                          className={downloadButtonClass}
+                          aria-label={t(`查看截图 ${f.title}`, `View snapshots ${f.title}`)}
+                        >
+                          <Images className="h-3.5 w-3.5" aria-hidden="true" /> {t("查看截图", "Snapshots")}
+                        </button>
+                      ) : f.cover_path && f.media_type !== "image" ? (
                         <button
                           type="button"
                           onClick={() => handleDownloadCover(f)}
@@ -1785,7 +2157,7 @@ export default function MediaLibraryPage() {
                         >
                           <ImageDown className="h-3.5 w-3.5" aria-hidden="true" /> {t("下载封面", "Cover")}
                         </button>
-                      )}
+                      ) : null}
                       <Button variant="danger" size="sm" onClick={() => setDeleteTarget(f)} aria-label={t(`删除 ${f.file_name}`, `Delete ${f.file_name}`)}>
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> {t("删除", "Delete")}
                       </Button>
@@ -1834,10 +2206,11 @@ export default function MediaLibraryPage() {
                         </td>
                         <td className="py-2.5 px-4 max-w-md">
                           <div className="flex items-center gap-3 min-w-0">
-                            {f.cover_path && (
+                            {(f.cover_path || f.media_type === "image") && (
                               <MediaCoverThumb
                                 mediaId={f.id}
                                 title={f.title}
+                                action={f.cover_path ? "cover" : "stream"}
                                 className="w-16 h-10"
                                 ariaLabel={t(`播放或预览 ${f.file_name}`, `Play or preview ${f.file_name}`)}
                                 onClick={() =>
@@ -1907,7 +2280,17 @@ export default function MediaLibraryPage() {
                           >
                             <Download className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
-                          {f.cover_path && (
+                          {f.media_type === "recording" || f.source_type === "recording" ? (
+                            <button
+                              type="button"
+                              onClick={() => openStreamerSnapshots(f)}
+                              className={downloadButtonClass}
+                              aria-label={t(`查看截图 ${f.title}`, `View snapshots ${f.title}`)}
+                              title={t("查看截图", "View Snapshots")}
+                            >
+                              <Images className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          ) : f.cover_path && f.media_type !== "image" ? (
                             <button
                               type="button"
                               onClick={() => handleDownloadCover(f)}
@@ -1917,7 +2300,7 @@ export default function MediaLibraryPage() {
                             >
                               <ImageDown className="h-3.5 w-3.5" aria-hidden="true" />
                             </button>
-                          )}
+                          ) : null}
                           <Button
                             variant="danger"
                             size="sm"
@@ -1948,6 +2331,12 @@ export default function MediaLibraryPage() {
       </Card>
 
       <MediaPlayerModal item={previewItem} onClose={() => setPreviewItem(null)} />
+
+      <StreamerImageGalleryModal
+        group={activeImageGroup}
+        onClose={() => setActiveImageGroup(null)}
+        onMutated={() => void loadRef.current(true)}
+      />
 
       {uploadTarget && uploadTarget.provider === "openlist" && (
         <OpenListUploadDialog
@@ -2005,6 +2394,20 @@ export default function MediaLibraryPage() {
         loading={batchDeleting}
         onConfirm={handleBatchDelete}
         onCancel={() => setConfirmBatchDelete(false)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteGroupTarget)}
+        title={t("删除主播图片分组", "Delete Streamer Album")}
+        description={t(
+          `确定删除「${deleteGroupTarget?.author || t("未归类图片", "Uncategorized Images")}」的全部 ${deleteGroupTarget?.image_count || 0} 张图片吗？删除后无法恢复。`,
+          `Delete all ${deleteGroupTarget?.image_count || 0} images for "${deleteGroupTarget?.author || "Uncategorized Images"}"? This cannot be undone.`
+        )}
+        confirmLabel={t(`删除全部 (${deleteGroupTarget?.image_count || 0} 张)`, `Delete All (${deleteGroupTarget?.image_count || 0})`)}
+        variant="danger"
+        loading={deletingGroup}
+        onConfirm={confirmDeleteImageGroup}
+        onCancel={() => setDeleteGroupTarget(null)}
       />
     </div>
   );

@@ -45,6 +45,7 @@ import {
   Input,
   PageHeader,
   Select,
+  Textarea,
   ToggleSwitch,
 } from "@/components/ui/primitives";
 import { useLocale } from "@/components/ui/locale-provider";
@@ -62,7 +63,16 @@ interface UserSettings {
   storage_delete_local?: boolean;
   webhook_url?: string | null;
   recording_segment_minutes?: number;
+  recording_split_minutes?: number;
   max_recording_minutes?: number;
+  recording_snapshot_count?: number;
+  ai_snapshot_enabled?: boolean;
+  ai_snapshot_api_base?: string;
+  ai_snapshot_model?: string;
+  ai_snapshot_prompt?: string;
+  ai_snapshot_api_key?: string;
+  ai_snapshot_has_api_key?: boolean;
+  ai_snapshot_configured?: boolean;
   parser_concurrency?: number;
   media_worker_concurrency?: number;
   s3_endpoint?: string;
@@ -147,6 +157,13 @@ export default function SettingsPage() {
     storage_backend: "local",
     storage_delete_local: false,
     webhook_url: "",
+    ai_snapshot_enabled: false,
+    ai_snapshot_api_base: "https://integrate.api.nvidia.com/v1",
+    ai_snapshot_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    ai_snapshot_prompt: "",
+    ai_snapshot_api_key: "",
+    ai_snapshot_has_api_key: false,
+    ai_snapshot_configured: false,
     s3_endpoint: "",
     s3_region: "",
     s3_bucket: "",
@@ -203,6 +220,9 @@ export default function SettingsPage() {
   const [sendingSummary, setSendingSummary] = useState(false);
   const [tgActionResult, setTgActionResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [showTgToken, setShowTgToken] = useState(false);
+  const [testingAISnapshot, setTestingAISnapshot] = useState(false);
+  const [aiSnapshotTestResult, setAISnapshotTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showAISnapshotKey, setShowAISnapshotKey] = useState(false);
   const [diskGbInput, setDiskGbInput] = useState("5");
   const [diskPctInput, setDiskPctInput] = useState("90");
   const [cookieHoursInput, setCookieHoursInput] = useState("8");
@@ -210,7 +230,9 @@ export default function SettingsPage() {
   const [parserConcInput, setParserConcInput] = useState("0");
   const [mediaWorkerConcInput, setMediaWorkerConcInput] = useState("2");
   const [recSegmentMinInput, setRecSegmentMinInput] = useState("30");
+  const [recSplitMinInput, setRecSplitMinInput] = useState("0");
   const [maxRecMinInput, setMaxRecMinInput] = useState("0");
+  const [recSnapshotCountInput, setRecSnapshotCountInput] = useState("6");
   const [keys, setKeys] = useState<APIKeyItem[]>([]);
   const [newKeyName, setNewKeyName] = useState("");
   const [newKeyType, setNewKeyType] = useState<"parse" | "read_write" | "read">("parse");
@@ -238,6 +260,13 @@ export default function SettingsPage() {
       ...data,
       storage_delete_local: Boolean(data.storage_delete_local),
       webhook_url: data.webhook_url ?? "",
+      ai_snapshot_enabled: Boolean(data.ai_snapshot_enabled),
+      ai_snapshot_api_base: data.ai_snapshot_api_base || "https://integrate.api.nvidia.com/v1",
+      ai_snapshot_model: data.ai_snapshot_model || "nvidia/nemotron-3.5-super-vl-120b-a12b",
+      ai_snapshot_prompt: data.ai_snapshot_prompt ?? "",
+      ai_snapshot_api_key: "",
+      ai_snapshot_has_api_key: Boolean(data.ai_snapshot_has_api_key),
+      ai_snapshot_configured: Boolean(data.ai_snapshot_configured),
       s3_endpoint: data.s3_endpoint ?? "",
       s3_region: data.s3_region ?? "",
       s3_bucket: data.s3_bucket ?? "",
@@ -292,7 +321,9 @@ export default function SettingsPage() {
     setParserConcInput(String(data.parser_concurrency ?? 0));
     setMediaWorkerConcInput(String(data.media_worker_concurrency ?? 2));
     setRecSegmentMinInput(String(data.recording_segment_minutes ?? 30));
+    setRecSplitMinInput(String(data.recording_split_minutes ?? 0));
     setMaxRecMinInput(String(data.max_recording_minutes ?? 0));
+    setRecSnapshotCountInput(String(data.recording_snapshot_count ?? 6));
     setDiskGbInput(String(data.tg_disk_alert_threshold_gb ?? 5));
     setDiskPctInput(String(data.tg_disk_alert_threshold_pct ?? 90));
     setCookieHoursInput(String(data.tg_cookie_check_interval_hours ?? 8));
@@ -336,7 +367,10 @@ export default function SettingsPage() {
     const parsedParserConc = Math.min(100, Math.max(0, parseInt(parserConcInput, 10) || 0));
     const parsedMediaWorkerConc = Math.min(32, Math.max(0, parseInt(mediaWorkerConcInput, 10) || 0));
     const parsedSegMin = Math.min(1440, Math.max(1, parseInt(recSegmentMinInput, 10) || 30));
+    const parsedSplitMin = Math.min(1440, Math.max(0, parseInt(recSplitMinInput, 10) || 0));
     const parsedMaxRecMin = Math.min(1440, Math.max(0, parseInt(maxRecMinInput, 10) || 0));
+    const parsedSnapshotRaw = parseInt(recSnapshotCountInput, 10);
+    const parsedSnapshotCount = Number.isNaN(parsedSnapshotRaw) ? 6 : Math.max(0, parsedSnapshotRaw);
     const parsedDiskGb = Math.min(10000, Math.max(0, parseInt(diskGbInput, 10) || 0));
     const parsedDiskPct = Math.min(99, Math.max(0, parseInt(diskPctInput, 10) || 0));
     const parsedCookieHours = Math.min(168, Math.max(0, parseInt(cookieHoursInput, 10) || 0));
@@ -350,7 +384,14 @@ export default function SettingsPage() {
       parser_concurrency: parsedParserConc,
       media_worker_concurrency: parsedMediaWorkerConc,
       recording_segment_minutes: parsedSegMin,
+      recording_split_minutes: parsedSplitMin,
       max_recording_minutes: parsedMaxRecMin,
+      recording_snapshot_count: parsedSnapshotCount,
+      ai_snapshot_enabled: Boolean(settings.ai_snapshot_enabled),
+      ai_snapshot_api_base: (settings.ai_snapshot_api_base || "").trim(),
+      ai_snapshot_model: (settings.ai_snapshot_model || "").trim(),
+      ai_snapshot_prompt: (settings.ai_snapshot_prompt || "").trim(),
+      ai_snapshot_api_key: (settings.ai_snapshot_api_key || "").trim(),
       webhook_url: webhookTrimmed ? webhookTrimmed : null,
       s3_endpoint: (settings.s3_endpoint || "").trim(),
       s3_region: (settings.s3_region || "").trim(),
@@ -453,6 +494,31 @@ export default function SettingsPage() {
       toast.error(msg);
     } finally {
       setTestingStorage(false);
+    }
+  };
+
+  const testAISnapshot = async () => {
+    if (testingAISnapshot) return;
+    setTestingAISnapshot(true);
+    setAISnapshotTestResult(null);
+    try {
+      const res = await apiFetch<{ message?: string }>("/api/v1/settings/ai-snapshot/test", {
+        method: "POST",
+        body: JSON.stringify({
+          api_base: (settings.ai_snapshot_api_base || "").trim(),
+          model: (settings.ai_snapshot_model || "").trim(),
+          api_key: (settings.ai_snapshot_api_key || "").trim(),
+        }),
+      });
+      const msg = res.data?.message || t("视觉模型连接成功。", "Vision model connection succeeded.");
+      setAISnapshotTestResult({ ok: true, text: msg });
+      toast.success(msg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("视觉模型连接测试失败", "Vision model test failed");
+      setAISnapshotTestResult({ ok: false, text: msg });
+      toast.error(msg);
+    } finally {
+      setTestingAISnapshot(false);
     }
   };
 
@@ -1214,24 +1280,27 @@ export default function SettingsPage() {
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-border-subtle">
                     <div>
-                      <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="rec-segment-minutes">
-                        {t("录制分段时长（分钟）", "Recording Segment Length (min)")}
+                      <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="rec-split-minutes">
+                        {t("无缝分段保存（分钟）", "Seamless Split Output (min)")}
                       </label>
                       <Input
-                        id="rec-segment-minutes"
+                        id="rec-split-minutes"
                         type="number"
-                        min={1}
+                        min={0}
                         max={1440}
-                        value={recSegmentMinInput}
-                        onChange={(e) => setRecSegmentMinInput(e.target.value)}
+                        value={recSplitMinInput}
+                        onChange={(e) => setRecSplitMinInput(e.target.value)}
                       />
                       <p className="text-[11px] text-fg-muted mt-1">
-                        {t("每隔多少分钟保存一个安全分段，默认 30 分钟。", "Save a safe segment every N minutes (default 30).")}
+                        {t(
+                          "0 表示整场录完合并为一个视频；填 120 表示每 120 分钟由 FFmpeg 原生无缝切分保存一个完整成片并不断流继续录（不重连、不重复检测开播）。",
+                          "0 saves one file when offline; 120 seamlessly saves a complete video every 120 min via FFmpeg without disconnecting or re-checking live status."
+                        )}
                       </p>
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="max-rec-minutes">
-                        {t("单次最长录制（分钟）", "Max Recording Length (min)")}
+                        {t("单次总录制上限（分钟）", "Max Total Recording Length (min)")}
                       </label>
                       <Input
                         id="max-rec-minutes"
@@ -1242,7 +1311,41 @@ export default function SettingsPage() {
                         onChange={(e) => setMaxRecMinInput(e.target.value)}
                       />
                       <p className="text-[11px] text-fg-muted mt-1">
-                        {t("0 表示录到主播下播；填 60 表示最多连续录 60 分钟。", "0 records until offline; 60 stops after 60 minutes.")}
+                        {t(
+                          "0 表示一直录到主播下播；填 480 表示连续录满 480 分钟后自动停止（按时长拆文件请填左侧「无缝分段保存」）。",
+                          "0 records until offline; 480 stops after 480 total minutes (use Seamless Split on the left to split files without stopping)."
+                        )}
+                      </p>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="rec-segment-minutes">
+                        {t("内部容灾切片（分钟）", "Internal TS Crash-Safe Slice (min)")}
+                      </label>
+                      <Input
+                        id="rec-segment-minutes"
+                        type="number"
+                        min={1}
+                        max={1440}
+                        value={recSegmentMinInput}
+                        onChange={(e) => setRecSegmentMinInput(e.target.value)}
+                      />
+                      <p className="text-[11px] text-fg-muted mt-1">
+                        {t("底层临时 TS 切片粒度，用于防意外中断丢数据，默认 30 分钟。", "Underlying temporary TS slice interval for crash safety (default 30 min).")}
+                      </p>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="rec-snapshot-count">
+                        {t("录播自动高清截图（张）", "Auto Recording Snapshots")}
+                      </label>
+                      <Input
+                        id="rec-snapshot-count"
+                        type="number"
+                        min={0}
+                        value={recSnapshotCountInput}
+                        onChange={(e) => setRecSnapshotCountInput(e.target.value)}
+                      />
+                      <p className="text-[11px] text-fg-muted mt-1">
+                        {t("每次录完自动精选高清图并归类到「媒体库 → 图片」，默认 6 张（0 为关闭，不设上限）。", "Auto-captures HD snapshots into Media → Images after recording (default 6; 0 disables, no upper limit).")}
                       </p>
                     </div>
                   </div>
@@ -1260,6 +1363,238 @@ export default function SettingsPage() {
                       ariaLabel={t("默认保存封面", "Auto-download cover")}
                     />
                   </div>
+                </CardContent>
+              </Card>
+
+              <Card>
+                <CardHeader className="flex-row items-start justify-between gap-4 space-y-0">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Sparkles className="h-4 w-4 text-fg-muted" aria-hidden="true" />
+                      <CardTitle>{t("AI 视觉智能挑图（可选）", "AI Vision Snapshot Curation (Optional)")}</CardTitle>
+                      {settings.ai_snapshot_configured ? (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-status-success-border bg-status-success-bg px-2 py-0.5 text-[11px] font-medium text-status-success">
+                          <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                          {settings.ai_snapshot_enabled ? t("已启用", "Active") : t("已配置（未开启）", "Configured (Off)")}
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center rounded-full border border-border-default bg-bg-secondary px-2 py-0.5 text-[11px] font-medium text-fg-muted">
+                          {t("未配置", "Not Configured")}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-fg-muted">
+                      {t(
+                        "录播完成后将候选帧拼成 1 张编号网格图交给云端视觉模型挑选最清晰、正脸最好看且不重复的画面（并将第 1 名设为视频封面）。支持英伟达 NIM 等 OpenAI 兼容接口；限流、超时或拒答时自动降级回本地挑图。",
+                        "Sends a numbered candidate contact sheet to an OpenAI-compatible vision model to pick the sharpest, most appealing, diverse frames (using #1 as cover). Falls back automatically on errors or rate limits."
+                      )}
+                    </p>
+                  </div>
+                  <div className="shrink-0 pt-0.5">
+                    <ToggleSwitch
+                      checked={Boolean(settings.ai_snapshot_enabled)}
+                      onChange={(checked) => setSettings({ ...settings, ai_snapshot_enabled: checked })}
+                      ariaLabel={t("开启 AI 视觉挑图", "Enable AI vision snapshot curation")}
+                    />
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="ai-snap-api-base">
+                        {t("API 地址（OpenAI 兼容）", "API Base URL (OpenAI-Compatible)")}
+                      </label>
+                      <Input
+                        id="ai-snap-api-base"
+                        type="url"
+                        className="font-mono text-xs"
+                        placeholder="https://integrate.api.nvidia.com/v1"
+                        value={settings.ai_snapshot_api_base || ""}
+                        onChange={(e) => setSettings({ ...settings, ai_snapshot_api_base: e.target.value })}
+                      />
+                      <p className="text-[11px] text-fg-muted mt-1">
+                        {t("默认英伟达开发者接口，也可填 OpenAI / Gemini 兼容 / 硅基流动等地址。", "Defaults to NVIDIA NIM; works with any OpenAI-compatible vision endpoint.")}
+                      </p>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="ai-snap-api-key">
+                        {t("API Key", "API Key")}
+                      </label>
+                      <div className="relative">
+                        <Input
+                          id="ai-snap-api-key"
+                          type={showAISnapshotKey ? "text" : "password"}
+                          autoComplete="off"
+                          className="pr-9 font-mono text-xs"
+                          placeholder={
+                            settings.ai_snapshot_has_api_key
+                              ? t("已加密保存（留空保持不变）", "Saved securely (leave blank to keep)")
+                              : "nvapi-xxxxxxxxxxxxxxxxxxxxxxxx"
+                          }
+                          value={settings.ai_snapshot_api_key || ""}
+                          onChange={(e) => setSettings({ ...settings, ai_snapshot_api_key: e.target.value })}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowAISnapshotKey((v) => !v)}
+                          aria-label={showAISnapshotKey ? t("隐藏 API Key", "Hide API key") : t("显示 API Key", "Show API key")}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-fg-muted hover:text-fg-primary"
+                        >
+                          {showAISnapshotKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-fg-muted mt-1">
+                        {t("使用 AES-256-GCM 加密保存，绝不会明文返回给浏览器。", "Encrypted with AES-256-GCM; never returned in plaintext.")}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="ai-snap-model">
+                      {t("视觉模型名称", "Vision Model ID")}
+                    </label>
+                    <Input
+                      id="ai-snap-model"
+                      className="font-mono text-xs"
+                      placeholder="nvidia/nemotron-3.5-super-vl-120b-a12b"
+                      value={settings.ai_snapshot_model || ""}
+                      onChange={(e) => setSettings({ ...settings, ai_snapshot_model: e.target.value })}
+                    />
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-fg-muted">{t("快捷选择：", "Presets:")}</span>
+                      {[
+                        {
+                          label: t("Nemotron 3.5 Super VL（英伟达默认）", "Nemotron 3.5 Super VL (NVIDIA)"),
+                          apiBase: "https://integrate.api.nvidia.com/v1",
+                          model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                        },
+                        {
+                          label: t("Nemotron 3 Nano Omni 30B（英伟达更快）", "Nemotron 3 Nano Omni 30B (NVIDIA)"),
+                          apiBase: "https://integrate.api.nvidia.com/v1",
+                          model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                        },
+                        {
+                          label: t("Gemini 3.5 Flash Lite（Google）", "Gemini 3.5 Flash Lite (Google)"),
+                          apiBase: "https://generativelanguage.googleapis.com/v1beta/openai",
+                          model: "gemini-3.5-flash-lite",
+                        },
+                      ].map((preset) => (
+                        <button
+                          key={preset.model}
+                          type="button"
+                          onClick={() =>
+                            setSettings({
+                              ...settings,
+                              ai_snapshot_api_base: preset.apiBase,
+                              ai_snapshot_model: preset.model,
+                            })
+                          }
+                          className={cn(
+                            "rounded-full border px-2.5 py-0.5 text-[11px] transition-colors",
+                            settings.ai_snapshot_model === preset.model
+                              ? "border-fg-primary bg-bg-secondary font-medium text-fg-primary"
+                              : "border-border-default text-fg-secondary hover:bg-bg-secondary"
+                          )}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <label className="block text-xs font-medium text-fg-secondary" htmlFor="ai-snap-prompt">
+                        {t("自定义挑图偏好 / 提示词（可选）", "Custom Curation Prompt (Optional)")}
+                      </label>
+                      <span className="text-[11px] text-fg-muted tabular-nums">
+                        {(settings.ai_snapshot_prompt || "").length}/1000
+                      </span>
+                    </div>
+                    <Textarea
+                      id="ai-snap-prompt"
+                      rows={3}
+                      maxLength={1000}
+                      className="text-xs leading-relaxed"
+                      placeholder={t(
+                        "默认已内置：正脸清晰、可爱甜美、俏皮活泼、性感迷人、吐舌头、飞吻/亲吻、眨眼微笑、动作精彩且不重样。可在此填写额外重点偏好…",
+                        "Built-in default already favors sharp faces, cute/playful/lively/alluring expressions, tongue-out, blowing kisses, winks, smiles, and variety. Add extra preferences here…"
+                      )}
+                      value={settings.ai_snapshot_prompt || ""}
+                      onChange={(e) => setSettings({ ...settings, ai_snapshot_prompt: e.target.value })}
+                    />
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-fg-muted">{t("快捷偏好：", "Quick styles:")}</span>
+                      {[
+                        {
+                          label: t("可爱俏皮 · 吐舌飞吻", "Cute & Playful · Tongue/Kiss"),
+                          text: "优先挑选可爱甜美、俏皮活泼、吐舌头、飞吻亲吻、眨眼微笑、比心等生动表情和互动动作的画面。",
+                        },
+                        {
+                          label: t("性感迷人 · 穿搭身材", "Alluring · Outfit & Pose"),
+                          text: "优先挑选性感迷人、眼神撩人、姿态舒展、穿搭和身材线条构图出众的高光画面。",
+                        },
+                        {
+                          label: t("综合高光（可爱+性感+俏皮）", "All-Round Highlights"),
+                          text: "优先挑选可爱甜美、性感迷人、俏皮活泼的精彩瞬间，重点捕捉吐舌头、飞吻/亲吻、眨眼、微笑、撩发等生动表情与互动姿势，避免重复动作。",
+                        },
+                      ].map((chip) => (
+                        <button
+                          key={chip.label}
+                          type="button"
+                          onClick={() =>
+                            setSettings({
+                              ...settings,
+                              ai_snapshot_prompt: chip.text,
+                            })
+                          }
+                          className={cn(
+                            "rounded-full border px-2.5 py-0.5 text-[11px] transition-colors",
+                            settings.ai_snapshot_prompt === chip.text
+                              ? "border-fg-primary bg-bg-secondary font-medium text-fg-primary"
+                              : "border-border-default text-fg-secondary hover:bg-bg-secondary"
+                          )}
+                        >
+                          {chip.label}
+                        </button>
+                      ))}
+                      {(settings.ai_snapshot_prompt || "").trim().length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setSettings({ ...settings, ai_snapshot_prompt: "" })}
+                          className="rounded-full border border-border-default px-2.5 py-0.5 text-[11px] text-fg-muted hover:bg-bg-secondary hover:text-fg-primary transition-colors"
+                        >
+                          {t("清空（用内置默认）", "Clear (Use Default)")}
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-fg-muted mt-1.5">
+                      {t(
+                        "留空即使用内置精选提示词；填写后会作为最高优先级的审美/动作偏好发给视觉模型，保存后立即对新录播生效。",
+                        "Leave blank for the built-in default; any custom text is sent as top priority preferences to the vision model on new recordings."
+                      )}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={testingAISnapshot}
+                      onClick={testAISnapshot}
+                    >
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      {testingAISnapshot ? t("测试连接中…", "Testing…") : t("测试视觉模型连接", "Test Vision Model")}
+                    </Button>
+                    <span className="text-[11px] text-fg-muted">
+                      {t("会发送一张极小测试图验证 Key 与图片识别能力，测试通过后别忘了点击下方保存。", "Sends a tiny test image to verify key & vision support. Remember to Save below.")}
+                    </span>
+                  </div>
+
+                  {aiSnapshotTestResult && (
+                    <Alert variant={aiSnapshotTestResult.ok ? "success" : "error"}>{aiSnapshotTestResult.text}</Alert>
+                  )}
                 </CardContent>
               </Card>
 

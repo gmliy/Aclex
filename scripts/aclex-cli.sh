@@ -127,7 +127,7 @@ except Exception:
 
   echo -e "${BOLD}${CYAN}Aclex 版本信息${NC}"
   echo -e "  运行中 API 版本 : ${GREEN}${live_ver}${NC}"
-  echo -e "  配置 APP_VERSION: ${APP_VERSION:-0.2.0}"
+  echo -e "  配置 APP_VERSION: ${APP_VERSION:-0.3.0}"
   echo -e "  镜像标签 TAG    : ${ACLEX_TAG:-latest}"
   echo -e "  Git 分支 / 提交 : ${git_branch} (${git_commit})"
   echo -e "  安装目录        : ${ACLEX_DIR}"

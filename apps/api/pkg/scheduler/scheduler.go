@@ -478,8 +478,11 @@ func (r *Runner) recoverQueuedRecordingTasks(ctx context.Context) (int, int, int
 		       lr.platform_code, lr.room_url,
 		       COALESCE(rs.stream_quality, 'best'), COALESCE(rs.output_format, 'mp4'),
 		       rs.segment_seconds,
-		       CASE WHEN us.preferences->>'max_recording_minutes' ~ '^[0-9]+$'
-		            THEN (us.preferences->>'max_recording_minutes')::int * 60
+		       CASE WHEN us.preferences->>'recording_split_minutes' ~ '^[0-9]{1,4}$'
+		            THEN LEAST(GREATEST((us.preferences->>'recording_split_minutes')::int, 0), 1440) * 60
+		            ELSE 0 END,
+		       CASE WHEN us.preferences->>'max_recording_minutes' ~ '^[0-9]{1,4}$'
+		            THEN LEAST(GREATEST((us.preferences->>'max_recording_minutes')::int, 0), 1440) * 60
 		            ELSE 0 END,
 		       rs.created_at
 		FROM recording_sessions rs
@@ -496,9 +499,9 @@ func (r *Runner) recoverQueuedRecordingTasks(ctx context.Context) (int, int, int
 	var tasks []staleQueuedTask
 	for rows.Next() {
 		var id, userID, liveRoomID, platformCode, roomURL, quality, format string
-		var segmentSeconds, maxDurationSeconds int
+		var segmentSeconds, splitSeconds, maxDurationSeconds int
 		var createdAt time.Time
-		if err := rows.Scan(&id, &userID, &liveRoomID, &platformCode, &roomURL, &quality, &format, &segmentSeconds, &maxDurationSeconds, &createdAt); err != nil {
+		if err := rows.Scan(&id, &userID, &liveRoomID, &platformCode, &roomURL, &quality, &format, &segmentSeconds, &splitSeconds, &maxDurationSeconds, &createdAt); err != nil {
 			continue
 		}
 		tasks = append(tasks, staleQueuedTask{
@@ -512,6 +515,7 @@ func (r *Runner) recoverQueuedRecordingTasks(ctx context.Context) (int, int, int
 				"stream_quality":       quality,
 				"output_format":        format,
 				"segment_seconds":      segmentSeconds,
+				"split_seconds":        splitSeconds,
 				"max_duration_seconds": maxDurationSeconds,
 			},
 		})

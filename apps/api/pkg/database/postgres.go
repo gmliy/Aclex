@@ -121,6 +121,26 @@ func (db *DB) EnsureSchema(ctx context.Context) error {
 	if _, err := db.Pool.Exec(ctx, `ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS save_dir TEXT NOT NULL DEFAULT ''`); err != nil {
 		return fmt.Errorf("ensure api_keys.save_dir: %w", err)
 	}
+	// Allow background finalizing chunks (ended_at IS NOT NULL) to coexist with
+	// an active capturing session (ended_at IS NULL) for seamless rolling splits.
+	if _, err := db.Pool.Exec(ctx, `
+		DO $$
+		BEGIN
+			IF EXISTS (
+				SELECT 1 FROM pg_indexes
+				WHERE schemaname = current_schema()
+				  AND indexname = 'idx_recording_sessions_one_active_per_room'
+				  AND indexdef NOT LIKE '%ended_at IS NULL%'
+			) THEN
+				DROP INDEX idx_recording_sessions_one_active_per_room;
+			END IF;
+			CREATE UNIQUE INDEX IF NOT EXISTS idx_recording_sessions_one_active_per_room
+				ON recording_sessions(live_room_id)
+				WHERE status IN ('pending', 'queued', 'running', 'retrying') AND ended_at IS NULL;
+		END $$;
+	`); err != nil {
+		return fmt.Errorf("ensure recording_sessions active unique index: %w", err)
+	}
 	_, err := db.Pool.Exec(ctx, `
 		INSERT INTO platforms (code, name, category, engine, enabled, capabilities, version, health_status, domains)
 		VALUES

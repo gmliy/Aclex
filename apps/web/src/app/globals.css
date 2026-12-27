@@ -96,6 +96,8 @@
   html {
     color-scheme: light;
     -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+    overflow-x: clip;
   }
 
   html.dark {
@@ -105,12 +107,22 @@
   body {
     @apply bg-bg-primary text-fg-primary font-sans antialiased selection:bg-fg-primary/10 selection:text-fg-primary;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    overflow-x: clip;
   }
 
   input:not([type="checkbox"]):not([type="radio"]):focus,
   textarea:focus,
   select:focus {
     outline: none;
+  }
+
+  /* Prevent iOS Safari / mobile browsers from auto-zooming and distorting layout on input focus */
+  @media (max-width: 767px), (hover: none) and (pointer: coarse) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    textarea,
+    select {
+      font-size: 16px !important;
+    }
   }
 
   /* Subtle, unobtrusive scrollbars */

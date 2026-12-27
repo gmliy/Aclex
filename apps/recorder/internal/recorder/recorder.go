@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ type RecordingJob struct {
 	StreamQuality      string `json:"stream_quality"`
 	OutputFormat       string `json:"output_format"`
 	SegmentSeconds     int    `json:"segment_seconds"`
+	SplitSeconds       int    `json:"split_seconds"`
 	MaxDurationSeconds int    `json:"max_duration_seconds"`
 }
 
@@ -410,6 +412,9 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 	partIndex := 0
 	totalReconnects := 0
 	startedAt := time.Now()
+	chunkStartedAt := startedAt
+	var rolledBytes int64
+	rolledChunks := 0
 	stoppedByUser := false
 	stoppedByShutdown := false
 	notifiedStart := false
@@ -419,6 +424,12 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 	if job.SegmentSeconds < 60 {
 		job.SegmentSeconds = 1800
 	}
+	if job.SplitSeconds < 0 {
+		job.SplitSeconds = 0
+	} else if job.SplitSeconds > 86400 {
+		job.SplitSeconds = 86400
+	}
+	ffmpegSegSec, segmentsPerSplit := computeSegmentPlan(job.SegmentSeconds, job.SplitSeconds)
 
 	for consecutiveFailures <= maxConsecutiveFailures && partIndex < maxTotalParts {
 		if ctx.Err() != nil {
@@ -430,7 +441,7 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 			break
 		}
 
-		capturedSoFar := calcDirSize(tempDir)
+		capturedSoFar := rolledBytes + calcDirSize(tempDir)
 		streamInfo, err := m.fetchLiveStream(ctx, job)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -510,7 +521,13 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 			if !streamInfo.IsLive && streamInfo.Error == "" && job.LiveRoomID != "" {
 				_, _ = m.DB.Pool.Exec(context.Background(), `
 					UPDATE live_rooms
-					SET live_status = 'offline', last_checked_at = NOW(), updated_at = NOW()
+					SET live_status = 'offline',
+					    last_checked_at = NOW(),
+					    next_check_at = GREATEST(
+					        COALESCE(next_check_at, NOW()),
+					        NOW() + make_interval(secs => GREATEST(check_interval_seconds, 15))
+					    ),
+					    updated_at = NOW()
 					WHERE id = $1::uuid
 				`, job.LiveRoomID)
 				_ = m.Queue.PublishEvent(context.Background(), queue.TaskEvent{
@@ -559,6 +576,7 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 		`, job.SessionID, streamInfo.Title, totalReconnects)
 
 		segmentPattern := filepath.Join(tempDir, fmt.Sprintf("part_%03d_%%04d.ts", partIndex))
+		segmentListPath := ""
 		args := []string{
 			"-hide_banner", "-loglevel", "warning",
 		}
@@ -580,13 +598,21 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 			"-i", streamInfo.StreamURL,
 			"-c", "copy",
 			"-f", "segment",
-			"-segment_time", strconv.Itoa(job.SegmentSeconds),
+			"-segment_time", strconv.Itoa(ffmpegSegSec),
 			"-reset_timestamps", "1",
-			segmentPattern,
 		)
+		if segmentsPerSplit > 0 {
+			segmentListPath = filepath.Join(tempDir, fmt.Sprintf("part_%03d.list", partIndex))
+			args = append(args,
+				"-segment_list", segmentListPath,
+				"-segment_list_type", "flat",
+				"-segment_list_flags", "+live",
+			)
+		}
+		args = append(args, segmentPattern)
 
 		runStartedAt := time.Now()
-		beforeRunSize := calcDirSize(tempDir)
+		beforeRunSize := rolledBytes + calcDirSize(tempDir)
 		recCtx, cancelRec := context.WithCancel(context.Background())
 		cmd := exec.CommandContext(recCtx, "ffmpeg", args...)
 		stderrBuf := newBoundedBuffer(4096)
@@ -672,7 +698,21 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 					}
 					break waitLoop
 				}
-				dirSize := calcDirSize(tempDir)
+				if segmentsPerSplit > 0 {
+					closed := listClosedSegments(tempDir, partIndex, segmentListPath)
+					if shouldFlushRolledChunk(len(closed), segmentsPerSplit, job.SplitSeconds, ffmpegSegSec, time.Since(chunkStartedAt)) {
+						toFlush := closed
+						if len(toFlush) > segmentsPerSplit && time.Since(chunkStartedAt) < time.Duration(job.SplitSeconds)*time.Second {
+							toFlush = toFlush[:segmentsPerSplit]
+						}
+						if flushedBytes, ok := m.flushRolledChunk(job, toFlush, lastStreamTitle, chunkStartedAt); ok {
+							rolledBytes += flushedBytes
+							rolledChunks++
+							chunkStartedAt = time.Now()
+						}
+					}
+				}
+				dirSize := rolledBytes + calcDirSize(tempDir)
 				if dirSize > lastDirSize {
 					lastDirSize = dirSize
 					stallTicks = 0
@@ -743,14 +783,14 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 			m.Logger.Error("disk full during recording, finalizing captured segments without retry", "session_id", job.SessionID)
 			break
 		}
-		if free := diskFreeBytes(tempDir); free >= 0 && free < minRecordingFreeBytes && calcDirSize(tempDir) > 0 {
+		if free := diskFreeBytes(tempDir); free >= 0 && free < minRecordingFreeBytes && (rolledBytes+calcDirSize(tempDir)) > 0 {
 			m.Logger.Error("disk space low during recording, finalizing captured segments", "session_id", job.SessionID, "free_bytes", free)
 			break
 		}
 
 		// Reset consecutive failure count whenever this run captured meaningful data
 		// so long recordings survive intermittent CDN drops.
-		afterRunSize := calcDirSize(tempDir)
+		afterRunSize := rolledBytes + calcDirSize(tempDir)
 		if afterRunSize > beforeRunSize+32768 || time.Since(runStartedAt) >= 30*time.Second {
 			consecutiveFailures = 0
 		} else {
@@ -769,8 +809,35 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 	finalizeCtx, cancelFinalize := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelFinalize()
 
+	// Advance next_check_at on the room so the scheduler does not immediately
+	// re-poll the platform within seconds of this recording finishing.
+	m.advanceRoomNextCheck(finalizeCtx, job.LiveRoomID)
+
 	totalSize := calcDirSize(tempDir)
 	totalDur := int(time.Since(startedAt).Seconds())
+	if rolledChunks > 0 {
+		if tailDur := int(time.Since(chunkStartedAt).Seconds()); tailDur >= 0 {
+			totalDur = tailDur
+		}
+	}
+
+	// If all captured media was already seamlessly rolled out to completed chunk
+	// sessions and no trailing segment bytes remain, remove the empty parent
+	// session row so Recording History has no phantom zero-byte entry.
+	if totalSize == 0 && rolledChunks > 0 {
+		if _, err := m.DB.Pool.Exec(finalizeCtx, `DELETE FROM recording_sessions WHERE id = $1::uuid`, job.SessionID); err != nil {
+			m.Logger.Warn("failed to clean empty trailing parent session after seamless splits", "session_id", job.SessionID, "error", err)
+		}
+		_ = m.Queue.PublishEvent(finalizeCtx, queue.TaskEvent{
+			UserID:    job.UserID,
+			TaskType:  "recording",
+			TaskID:    job.SessionID,
+			EventType: "status_change",
+			Status:    "completed",
+		})
+		m.Logger.Info("recording finished with all chunks seamlessly handed off", "session_id", job.SessionID, "rolled_chunks", rolledChunks, "rolled_bytes", rolledBytes)
+		return
+	}
 
 	finalStatus := "completed"
 	if stoppedByShutdown {
@@ -915,12 +982,244 @@ func (m *Manager) notifyRecordingFailed(ctx context.Context, sessionID, userID, 
 func calcDirSize(dir string) int64 {
 	var total int64
 	_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
+		if err == nil && !info.IsDir() && !strings.HasSuffix(info.Name(), ".list") {
 			total += info.Size()
 		}
 		return nil
 	})
 	return total
+}
+
+// computeSegmentPlan derives FFmpeg's -segment_time and the number of closed
+// segments per rolling output file. When splitSeconds < 60, seamless rolling
+// splits are disabled (segmentsPerSplit == 0) and recording preserves the
+// original single-file-at-end behavior.
+func computeSegmentPlan(segmentSeconds, splitSeconds int) (ffmpegSegSec int, segmentsPerSplit int) {
+	if segmentSeconds < 60 {
+		segmentSeconds = 1800
+	}
+	if splitSeconds < 60 {
+		return segmentSeconds, 0
+	}
+	if splitSeconds > 86400 {
+		splitSeconds = 86400
+	}
+	if splitSeconds <= segmentSeconds {
+		return splitSeconds, 1
+	}
+	segmentsPerSplit = (splitSeconds + segmentSeconds - 1) / segmentSeconds
+	ffmpegSegSec = splitSeconds / segmentsPerSplit
+	if ffmpegSegSec < 60 {
+		ffmpegSegSec = 60
+	}
+	return ffmpegSegSec, segmentsPerSplit
+}
+
+// shouldFlushRolledChunk reports whether the accumulated guaranteed-closed TS
+// segments are ready to be handed off as a completed output video.
+func shouldFlushRolledChunk(closedCount, segmentsPerSplit, splitSeconds, ffmpegSegSec int, chunkElapsed time.Duration) bool {
+	if segmentsPerSplit <= 0 || splitSeconds < 60 || closedCount <= 0 {
+		return false
+	}
+	minElapsedForCount := time.Duration(splitSeconds)*time.Second - time.Duration(ffmpegSegSec/2)*time.Second
+	if minElapsedForCount < 30*time.Second {
+		minElapsedForCount = 30 * time.Second
+	}
+	if closedCount >= segmentsPerSplit && chunkElapsed >= minElapsedForCount {
+		return true
+	}
+	// Wall-clock fallback only applies well past splitSeconds (e.g. after long
+	// reconnect gaps left fewer than segmentsPerSplit closed files), never
+	// before FFmpeg has had a chance to finish the final in-progress segment.
+	wallFallback := time.Duration(splitSeconds)*time.Second + time.Duration(ffmpegSegSec/2)*time.Second
+	return chunkElapsed >= wallFallback
+}
+
+// listClosedSegments returns sorted absolute paths of non-empty .ts segments in
+// tempDir that are guaranteed closed and no longer being written by FFmpeg.
+func listClosedSegments(tempDir string, currentPartIndex int, currentListPath string) []string {
+	entries, err := os.ReadDir(tempDir)
+	if err != nil {
+		return nil
+	}
+	currentPrefix := fmt.Sprintf("part_%03d_", currentPartIndex)
+	var priorNames []string
+	var currentNames []string
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, "part_") || !strings.HasSuffix(name, ".ts") {
+			continue
+		}
+		info, statErr := entry.Info()
+		if statErr != nil || info.Size() <= 0 {
+			continue
+		}
+		if strings.HasPrefix(name, currentPrefix) {
+			currentNames = append(currentNames, name)
+		} else {
+			priorNames = append(priorNames, name)
+		}
+	}
+
+	sort.Strings(priorNames)
+	sort.Strings(currentNames)
+
+	closedInList := make(map[string]struct{})
+	if currentListPath != "" {
+		if raw, readErr := os.ReadFile(currentListPath); readErr == nil {
+			for _, line := range strings.Split(string(raw), "\n") {
+				item := strings.TrimSpace(line)
+				if item == "" || strings.ContainsAny(item, `/\`) || strings.Contains(item, "..") || !strings.HasSuffix(item, ".ts") {
+					continue
+				}
+				closedInList[item] = struct{}{}
+			}
+		}
+	}
+
+	result := make([]string, 0, len(priorNames)+len(currentNames))
+	for _, name := range priorNames {
+		result = append(result, filepath.Join(tempDir, name))
+	}
+	// Never include the lexicographically latest segment of the active FFmpeg
+	// run: FFmpeg is still writing to it until a newer segment file appears.
+	if len(currentNames) > 1 {
+		for _, name := range currentNames[:len(currentNames)-1] {
+			if _, ok := closedInList[name]; ok {
+				result = append(result, filepath.Join(tempDir, name))
+			}
+		}
+	}
+	return result
+}
+
+func (m *Manager) advanceRoomNextCheck(ctx context.Context, liveRoomID string) {
+	if liveRoomID == "" || m.DB == nil || m.DB.Pool == nil {
+		return
+	}
+	_, _ = m.DB.Pool.Exec(ctx, `
+		UPDATE live_rooms
+		SET next_check_at = GREATEST(
+			COALESCE(next_check_at, NOW()),
+			NOW() + make_interval(secs => GREATEST(check_interval_seconds, 15))
+		)
+		WHERE id = $1::uuid
+	`, liveRoomID)
+}
+
+// flushRolledChunk atomically moves a batch of guaranteed-closed .ts segments
+// into a dedicated chunk temp_dir, creates a finalizing recording_sessions row,
+// and hands it off to media-worker without interrupting the live FFmpeg run.
+func (m *Manager) flushRolledChunk(
+	job RecordingJob,
+	closedPaths []string,
+	streamTitle string,
+	chunkStartedAt time.Time,
+) (int64, bool) {
+	if len(closedPaths) == 0 {
+		return 0, false
+	}
+	var chunkBytes int64
+	for _, p := range closedPaths {
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() || info.Size() <= 0 {
+			return 0, false
+		}
+		chunkBytes += info.Size()
+	}
+	if chunkBytes <= 0 {
+		return 0, false
+	}
+
+	chunkSessionID := uuid.NewString()
+	chunkTempDir := filepath.Join(m.Cfg.StorageRoot, "tmp", "rec_"+chunkSessionID)
+	if err := os.MkdirAll(chunkTempDir, 0o755); err != nil {
+		m.Logger.Warn("failed to create temp dir for seamless split chunk", "session_id", job.SessionID, "error", err)
+		return 0, false
+	}
+
+	type movedPair struct{ src, dst string }
+	moved := make([]movedPair, 0, len(closedPaths))
+	rollbackFiles := func() {
+		for i := len(moved) - 1; i >= 0; i-- {
+			_ = os.Rename(moved[i].dst, moved[i].src)
+		}
+		_ = os.RemoveAll(chunkTempDir)
+	}
+
+	for _, src := range closedPaths {
+		dst := filepath.Join(chunkTempDir, filepath.Base(src))
+		if err := os.Rename(src, dst); err != nil {
+			m.Logger.Warn("failed to move closed segment for seamless split, rolling back", "session_id", job.SessionID, "file", filepath.Base(src), "error", err)
+			rollbackFiles()
+			return 0, false
+		}
+		moved = append(moved, movedPair{src: src, dst: dst})
+	}
+
+	handoffCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	chunkDur := int(time.Since(chunkStartedAt).Seconds())
+	if chunkDur < 1 {
+		chunkDur = 1
+	}
+
+	tag, err := m.DB.Pool.Exec(handoffCtx, `
+		INSERT INTO recording_sessions (
+			id, user_id, live_room_id, trigger_mode, status,
+			stream_title, stream_quality, output_format, segment_seconds,
+			duration_seconds, file_size_bytes, worker_id, temp_dir,
+			started_at, ended_at
+		)
+		SELECT
+			$1::uuid, user_id, live_room_id, trigger_mode, 'running'::task_status,
+			COALESCE(NULLIF($2, ''), stream_title), stream_quality, output_format, segment_seconds,
+			$3, $4, $5, $6,
+			$7, NOW()
+		FROM recording_sessions
+		WHERE id = $8::uuid
+	`, chunkSessionID, streamTitle, chunkDur, chunkBytes, m.WorkerID, chunkTempDir, chunkStartedAt, job.SessionID)
+	if err != nil || tag.RowsAffected() == 0 {
+		m.Logger.Error("failed to insert seamless split recording session, rolling back files", "session_id", job.SessionID, "chunk_session_id", chunkSessionID, "error", err)
+		rollbackFiles()
+		return 0, false
+	}
+
+	if err := m.Queue.Enqueue(handoffCtx, queue.QueueMediaPostprocess, map[string]any{
+		"job_type":      "recording_finalize",
+		"session_id":    chunkSessionID,
+		"user_id":       job.UserID,
+		"platform_code": job.PlatformCode,
+		"stream_title":  streamTitle,
+		"temp_dir":      chunkTempDir,
+		"output_format": job.OutputFormat,
+		"final_status":  "completed",
+	}); err != nil {
+		m.Logger.Error("failed to enqueue seamless split postprocess job, rolling back", "session_id", job.SessionID, "chunk_session_id", chunkSessionID, "error", err)
+		_, _ = m.DB.Pool.Exec(handoffCtx, `DELETE FROM recording_sessions WHERE id = $1::uuid`, chunkSessionID)
+		rollbackFiles()
+		return 0, false
+	}
+
+	_ = m.Queue.PublishEvent(handoffCtx, queue.TaskEvent{
+		UserID:    job.UserID,
+		TaskType:  "recording",
+		TaskID:    chunkSessionID,
+		EventType: "status_change",
+		Status:    "finalizing",
+	})
+	m.Logger.Info("seamlessly rolled recording chunk to media-worker",
+		"parent_session_id", job.SessionID,
+		"chunk_session_id", chunkSessionID,
+		"segments", len(moved),
+		"bytes", chunkBytes,
+		"duration_seconds", chunkDur,
+	)
+	return chunkBytes, true
 }
 
 // diskFreeBytes returns free bytes on the filesystem holding path, or -1

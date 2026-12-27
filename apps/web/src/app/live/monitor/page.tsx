@@ -119,7 +119,10 @@ export default function LiveMonitorPage() {
           if (rec.stage === "finalizing") {
             stoppedSessionIdsRef.current.delete(rec.id);
           }
-          map[rec.live_room_id] = { ...rec, stage };
+          const existing = map[rec.live_room_id];
+          if (!existing || (existing.stage === "finalizing" && stage !== "finalizing")) {
+            map[rec.live_room_id] = { ...rec, stage };
+          }
         }
       }
       for (const sid of Array.from(stoppedSessionIdsRef.current)) {

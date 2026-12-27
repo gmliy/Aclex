@@ -24,7 +24,9 @@ from app.ffmpeg_ops import (
     IMAGE_EXTENSIONS,
     SIDECAR_EXTENSIONS,
     VIDEO_EXTENSIONS,
+    extract_recording_snapshots,
     extract_thumbnail,
+    make_image_thumbnail,
     merge_ts_segments,
     verify_integrity,
 )
@@ -48,7 +50,7 @@ def _env_int(key: str, default: int, minimum: Optional[int] = None) -> int:
 
 
 MEDIA_WORKER_CONCURRENCY = _env_int("MEDIA_WORKER_CONCURRENCY", 2, minimum=1)
-APP_VERSION = os.getenv("APP_VERSION", "0.2.0")
+APP_VERSION = os.getenv("APP_VERSION", "0.3.0")
 WORKER_ID = f"media-worker-{socket.gethostname()}"
 
 _active_lock = threading.Lock()
@@ -537,7 +539,7 @@ PLATFORM_LABELS = {
 }
 
 
-def _get_recording_meta(session_id: str) -> Dict[str, str]:
+def _get_recording_meta(session_id: str) -> Dict[str, Any]:
     safe_id = str(uuid.UUID(session_id))
     for attempt in range(3):
         try:
@@ -548,9 +550,19 @@ def _get_recording_meta(session_id: str) -> Dict[str, str]:
             )
             if resp.status_code == 200:
                 data = (resp.json() or {}).get("data") or {}
+                raw_snap = data.get("snapshot_count")
+                snap_count = 6
+                if isinstance(raw_snap, (int, float)) and not isinstance(raw_snap, bool):
+                    snap_count = max(0, int(raw_snap))
+                ai_snapshot = data.get("ai_snapshot") if isinstance(data.get("ai_snapshot"), dict) else None
                 return {
                     "streamer_name": str(data.get("streamer_name") or "").strip(),
                     "stream_title": str(data.get("stream_title") or "").strip(),
+                    "room_url": str(data.get("room_url") or "").strip(),
+                    "room_id": str(data.get("room_id") or "").strip(),
+                    "avatar_url": str(data.get("avatar_url") or "").strip(),
+                    "snapshot_count": snap_count,
+                    "ai_snapshot": ai_snapshot,
                 }
             if resp.status_code == 404:
                 return {}
@@ -564,6 +576,112 @@ def _get_recording_meta(session_id: str) -> Dict[str, str]:
         if attempt < 2:
             time.sleep(1.5 * (attempt + 1))
     return {}
+
+
+def _extract_and_prepare_recording_snapshots(
+    video_path: Path,
+    session_id: str,
+    file_stem: str,
+    ts_file: str,
+    check: Dict[str, Any],
+    snapshot_count: int,
+    ai_config: Optional[Dict[str, Any]] = None,
+) -> tuple[Optional[str], List[Dict[str, Any]]]:
+    """Extract HD snapshots for a finished recording and derive an upgraded video cover.
+
+    Returns (best_cover_rel_path, prepared_snapshots). Never raises: any error
+    logs a warning and returns (None, []) so callers fall back cleanly.
+    """
+    if snapshot_count <= 0:
+        return None, []
+
+    work_dir = STORAGE_ROOT / "tmp" / f"snap_{session_id[:12]}_{uuid.uuid4().hex[:6]}"
+    images_dir = STORAGE_ROOT / "images"
+    covers_dir = STORAGE_ROOT / "covers"
+    prepared: List[Dict[str, Any]] = []
+    best_cover_rel: Optional[str] = None
+    try:
+        images_dir.mkdir(parents=True, exist_ok=True)
+        covers_dir.mkdir(parents=True, exist_ok=True)
+        selected = extract_recording_snapshots(
+            video_path,
+            work_dir,
+            count=snapshot_count,
+            duration_seconds=check.get("duration_seconds"),
+            width=check.get("width"),
+            height=check.get("height"),
+            ai_config=ai_config,
+        )
+        if not selected:
+            return None, []
+
+        total = len(selected)
+        best_image_path: Optional[Path] = None
+        for idx, item in enumerate(selected, start=1):
+            src_img = Path(item["path"])
+            dest_img = _reserve_dest_path(images_dir, f"{file_stem}_{ts_file}_shot{idx:02d}.jpg")
+            _ensure_within_dir(dest_img, images_dir)
+            try:
+                shutil.move(str(src_img), str(dest_img))
+            except Exception:
+                dest_img.unlink(missing_ok=True)
+                continue
+
+            thumb_rel: Optional[str] = None
+            thumb_dest = _reserve_dest_path(covers_dir, f"rec_{session_id[:12]}_shot{idx:02d}_thumb.jpg")
+            try:
+                _ensure_within_dir(thumb_dest, covers_dir)
+                made = make_image_thumbnail(dest_img, thumb_dest, max_width=960, quality=3)
+                if made is not None and made.exists() and made.stat().st_size > 0:
+                    thumb_rel = f"covers/{made.name}"
+                else:
+                    thumb_dest.unlink(missing_ok=True)
+            except Exception:
+                thumb_dest.unlink(missing_ok=True)
+
+            if item.get("is_best") or best_image_path is None:
+                best_image_path = dest_img
+
+            prepared.append(
+                {
+                    "dest_path": dest_img,
+                    "storage_path": f"images/{dest_img.name}",
+                    "file_name": dest_img.name,
+                    "cover_path": thumb_rel,
+                    "file_size_bytes": dest_img.stat().st_size,
+                    "sha256_hash": item.get("sha256"),
+                    "snapshot_index": idx,
+                    "snapshot_total": total,
+                    "captured_at_seconds": round(float(item.get("timestamp_seconds") or 0.0), 1),
+                }
+            )
+
+        if best_image_path is not None and best_image_path.exists():
+            cover_dest = _reserve_dest_path(covers_dir, f"rec_{session_id[:12]}_thumb.jpg")
+            try:
+                _ensure_within_dir(cover_dest, covers_dir)
+                made_cover = make_image_thumbnail(best_image_path, cover_dest, max_width=960, quality=3)
+                if made_cover is not None and made_cover.exists() and made_cover.stat().st_size > 0:
+                    best_cover_rel = f"covers/{made_cover.name}"
+                else:
+                    cover_dest.unlink(missing_ok=True)
+            except Exception:
+                cover_dest.unlink(missing_ok=True)
+        return best_cover_rel, prepared
+    except Exception as exc:
+        logger.warning("recording snapshot extraction skipped for %s: %s", session_id, _redact_text(exc))
+        for p in prepared:
+            try:
+                Path(p["dest_path"]).unlink(missing_ok=True)
+                if p.get("cover_path"):
+                    (STORAGE_ROOT / p["cover_path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if best_cover_rel:
+            (STORAGE_ROOT / best_cover_rel).unlink(missing_ok=True)
+        return None, []
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def _finalize_recording(job: Dict[str, Any]) -> None:
@@ -641,11 +759,16 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
         ts_file = cst_now.strftime("%Y-%m-%d-%H-%M")
         streamer_name = str(job.get("streamer_name") or "").strip()
         raw_title = str(job.get("stream_title") or "").strip()
+        meta = _get_recording_meta(session_id)
         if not streamer_name:
-            meta = _get_recording_meta(session_id)
-            streamer_name = meta.get("streamer_name") or ""
-            if not raw_title:
-                raw_title = meta.get("stream_title") or ""
+            streamer_name = str(meta.get("streamer_name") or "").strip()
+        if not raw_title:
+            raw_title = str(meta.get("stream_title") or "").strip()
+        room_url = str(meta.get("room_url") or "").strip()
+        room_id = str(meta.get("room_id") or "").strip()
+        avatar_url = str(meta.get("avatar_url") or "").strip()
+        snapshot_count = meta.get("snapshot_count") if isinstance(meta.get("snapshot_count"), int) else 6
+        ai_snapshot_cfg = meta.get("ai_snapshot") if isinstance(meta.get("ai_snapshot"), dict) else None
         display_name = streamer_name or raw_title or f"Live_{session_id[:8]}"
         safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", display_name).strip(" ._")[:60] or f"live_{session_id[:8]}"
         platform_label = PLATFORM_LABELS.get(str(job.get("platform_code") or "").strip().lower(), "")
@@ -661,15 +784,32 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
 
         keepalive_thread = threading.Thread(target=_keepalive_loop, daemon=True)
         keepalive_thread.start()
+        prepared_snapshots: List[Dict[str, Any]] = []
+        cover_rel: Optional[str] = None
         try:
             merge_ts_segments(segments, out_path)
             check = verify_integrity(out_path)
+            if check.get("verified"):
+                cover_rel, prepared_snapshots = _extract_and_prepare_recording_snapshots(
+                    out_path, session_id, file_stem, ts_file, check, snapshot_count, ai_config=ai_snapshot_cfg
+                )
+                if not cover_rel:
+                    cover_rel = _try_extract_cover(out_path, f"rec_{session_id[:12]}")
         finally:
             stop_keepalive.set()
             keepalive_thread.join(timeout=2.0)
+
+        def _cleanup_prepared_snapshots() -> None:
+            for snap in prepared_snapshots:
+                try:
+                    Path(snap["dest_path"]).unlink(missing_ok=True)
+                    if snap.get("cover_path"):
+                        (STORAGE_ROOT / snap["cover_path"]).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
         if check.get("verified"):
             title = display_name
-            cover_rel = _try_extract_cover(out_path, f"rec_{session_id[:12]}")
             try:
                 media_payload: Dict[str, Any] = {
                     "user_id": user_id,
@@ -696,6 +836,7 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
                 out_path.unlink(missing_ok=True)
                 if cover_rel:
                     (STORAGE_ROOT / cover_rel).unlink(missing_ok=True)
+                _cleanup_prepared_snapshots()
                 if exc.response is not None and exc.response.status_code == 404:
                     logger.info("recording session %s was deleted during postprocess; cleaned up output file", session_id)
                     keep_temp = False
@@ -705,11 +846,13 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
                 out_path.unlink(missing_ok=True)
                 if cover_rel:
                     (STORAGE_ROOT / cover_rel).unlink(missing_ok=True)
+                _cleanup_prepared_snapshots()
                 raise
             if not media_file_id or int(check.get("size_bytes") or 0) <= 0:
                 out_path.unlink(missing_ok=True)
                 if cover_rel:
                     (STORAGE_ROOT / cover_rel).unlink(missing_ok=True)
+                _cleanup_prepared_snapshots()
                 _update_recording(
                     session_id,
                     {
@@ -719,6 +862,59 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
                     },
                 )
                 return
+
+            # Register the extracted HD snapshots into the Media Library image category.
+            # Failures here are logged and cleaned up individually without failing the recording.
+            for snap in prepared_snapshots:
+                snap_meta: Dict[str, Any] = {
+                    "author": display_name,
+                    "recording_session_id": session_id,
+                    "snapshot_index": snap["snapshot_index"],
+                    "snapshot_total": snap["snapshot_total"],
+                    "captured_at_seconds": snap["captured_at_seconds"],
+                }
+                if room_url:
+                    snap_meta["author_url"] = room_url
+                if room_id:
+                    snap_meta["author_id"] = room_id
+                if avatar_url:
+                    snap_meta["author_avatar"] = avatar_url
+                snap_payload: Dict[str, Any] = {
+                    "user_id": user_id,
+                    "media_type": "image",
+                    "source_type": "recording_snapshot",
+                    "source_task_id": session_id,
+                    "platform_code": job.get("platform_code"),
+                    "source_url": room_url or None,
+                    "title": display_name,
+                    "file_name": snap["file_name"],
+                    "storage_path": snap["storage_path"],
+                    "mime_type": "image/jpeg",
+                    "file_ext": "jpg",
+                    "file_size_bytes": snap["file_size_bytes"],
+                    "sha256_hash": snap.get("sha256_hash"),
+                    "width": check.get("width"),
+                    "height": check.get("height"),
+                    "integrity_status": "verified",
+                    "metadata": snap_meta,
+                }
+                if snap.get("cover_path"):
+                    snap_payload["cover_path"] = snap["cover_path"]
+                try:
+                    _register_media(snap_payload)
+                except Exception as snap_exc:
+                    logger.warning(
+                        "failed to register recording snapshot %s for session %s: %s",
+                        snap["file_name"],
+                        session_id,
+                        _redact_text(snap_exc),
+                    )
+                    try:
+                        Path(snap["dest_path"]).unlink(missing_ok=True)
+                        if snap.get("cover_path"):
+                            (STORAGE_ROOT / snap["cover_path"]).unlink(missing_ok=True)
+                    except OSError:
+                        pass
             keep_temp = False
             duration_int = int(check["duration_seconds"]) if check.get("duration_seconds") is not None else None
             final_status = str(job.get("final_status") or "completed").strip()

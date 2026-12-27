@@ -163,7 +163,10 @@ export default function LiveRoomsPage() {
           if (rec.stage === "finalizing") {
             stoppedSessionIdsRef.current.delete(rec.id);
           }
-          map[rec.live_room_id] = { id: rec.id, stage };
+          const existing = map[rec.live_room_id];
+          if (!existing || (existing.stage === "finalizing" && stage !== "finalizing")) {
+            map[rec.live_room_id] = { id: rec.id, stage };
+          }
         }
       }
       for (const rec of failedRes.data || []) {

@@ -278,6 +278,27 @@ def _update_parse_task(task_id: str, payload: Dict[str, Any]) -> None:
             time.sleep(1.0 * (attempt + 1))
 
 
+def _is_live_room_recording(room_id: str) -> bool:
+    """Return True when the live room already has an active recording session.
+
+    Fails open (returns False) on transient API errors so monitoring never stalls.
+    """
+    try:
+        safe_room_id = _validate_uuid(room_id, "room_id")
+        resp = _http_client.get(
+            f"{config.api_internal_url}/api/v1/internal/live-rooms/{safe_room_id}/recording-active",
+            headers=_internal_headers(),
+            timeout=3.0,
+        )
+        if resp.status_code != 200:
+            return False
+        data = (resp.json() or {}).get("data") or {}
+        return bool(data.get("active"))
+    except Exception as exc:
+        logger.debug("active recording check failed for room %s: %s", room_id, redact_text(str(exc)))
+        return False
+
+
 def _update_live_room_status(room_id: str, payload: Dict[str, Any]) -> None:
     safe_room_id = _validate_uuid(room_id, "room_id")
     for attempt in range(3):
@@ -369,6 +390,9 @@ def _handle_job(queue_name: str, job: Dict[str, Any]) -> None:
                 )
                 return
             platform_code = str(job.get("platform_code") or "generic").strip() or "generic"
+            if not job.get("force") and _is_live_room_recording(room_id):
+                logger.info("Skipping live room check %s (%s): recording already active", room_id, platform_code)
+                return
             logger.info("Checking live room %s (%s)", room_id, platform_code)
             try:
                 adapter = registry.resolve(room_url, media_kind="live", platform_hint=platform_code)

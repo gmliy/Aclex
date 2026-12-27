@@ -23,8 +23,9 @@ import (
 	"github.com/gmliy/aclex/apps/api/pkg/security"
 )
 
-func (s *Server) loadRecordingDurationSettings(ctx context.Context, userID string) (int, int) {
+func (s *Server) loadRecordingDurationSettings(ctx context.Context, userID string) (int, int, int) {
 	segSec := 1800
+	splitSec := 0
 	maxDurSec := 0
 	var rawPrefs json.RawMessage
 	if err := s.DB.Pool.QueryRow(ctx, `SELECT preferences FROM user_settings WHERE user_id = $1::uuid`, userID).Scan(&rawPrefs); err == nil && len(rawPrefs) > 0 {
@@ -33,12 +34,15 @@ func (s *Server) loadRecordingDurationSettings(ctx context.Context, userID strin
 			if v, ok := prefs["recording_segment_minutes"].(float64); ok && int(v) >= 1 && int(v) <= 1440 {
 				segSec = int(v) * 60
 			}
+			if v, ok := prefs["recording_split_minutes"].(float64); ok && int(v) >= 0 && int(v) <= 1440 {
+				splitSec = int(v) * 60
+			}
 			if v, ok := prefs["max_recording_minutes"].(float64); ok && int(v) >= 0 && int(v) <= 1440 {
 				maxDurSec = int(v) * 60
 			}
 		}
 	}
-	return segSec, maxDurSec
+	return segSec, splitSec, maxDurSec
 }
 
 func (s *Server) ListLiveRooms(w http.ResponseWriter, r *http.Request) {
@@ -811,6 +815,7 @@ func (s *Server) TriggerLiveCheck(w http.ResponseWriter, r *http.Request) {
 		"platform_code": platformCode,
 		"room_url":      roomURL,
 		"auto_record":   autoRecord,
+		"force":         true,
 	}); err != nil {
 		response.Error(w, http.StatusServiceUnavailable, response.CodeInternalError, "live monitor queue unavailable")
 		return
@@ -840,6 +845,29 @@ func (s *Server) ServeLiveRoomAvatar(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.serveProxiedAvatar(w, r, avatarURL, platformCode)
+}
+
+// InternalCheckLiveRoomRecordingActive reports whether a live room currently
+// has an active recording session so the parser worker can skip queued live
+// checks that became redundant once recording started.
+func (s *Server) InternalCheckLiveRoomRecordingActive(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !isValidUUID(id) {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid live room id")
+		return
+	}
+	var active bool
+	if err := s.DB.Pool.QueryRow(r.Context(), `
+		SELECT EXISTS (
+			SELECT 1 FROM recording_sessions
+			WHERE live_room_id = $1::uuid
+			  AND status IN ('pending', 'queued', 'running', 'retrying')
+		)
+	`, id).Scan(&active); err != nil {
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to check active recording status")
+		return
+	}
+	response.OK(w, map[string]bool{"active": active})
 }
 
 // InternalUpdateLiveRoomStatus persists live room check results from the parser worker
@@ -956,7 +984,7 @@ func (s *Server) InternalUpdateLiveRoomStatus(w http.ResponseWriter, r *http.Req
 			})
 		}
 		if qErr == nil && quotaOK {
-			defaultSegSec, maxDurSec := s.loadRecordingDurationSettings(r.Context(), userID)
+			defaultSegSec, splitSec, maxDurSec := s.loadRecordingDurationSettings(r.Context(), userID)
 			tx, txErr := s.DB.Pool.Begin(r.Context())
 			if txErr == nil {
 				defer func() { _ = tx.Rollback(r.Context()) }()
@@ -977,7 +1005,7 @@ func (s *Server) InternalUpdateLiveRoomStatus(w http.ResponseWriter, r *http.Req
 					if canAutoRecord {
 						if err := tx.QueryRow(r.Context(), `
 					SELECT COUNT(*) FROM recording_sessions
-					WHERE user_id = $1::uuid AND status IN ('pending', 'queued', 'running', 'retrying')
+					WHERE user_id = $1::uuid AND status IN ('pending', 'queued', 'running', 'retrying') AND ended_at IS NULL
 				`, userID).Scan(&userActiveCount); err != nil {
 							s.Logger.Warn("failed to count user active recordings", "user_id", userID, "error", err)
 							canAutoRecord = false
@@ -1039,6 +1067,7 @@ func (s *Server) InternalUpdateLiveRoomStatus(w http.ResponseWriter, r *http.Req
 									"stream_quality":       quality,
 									"output_format":        outFmt,
 									"segment_seconds":      segSec,
+									"split_seconds":        splitSec,
 									"max_duration_seconds": maxDurSec,
 								}); err != nil {
 									_, _ = s.DB.Pool.Exec(r.Context(), `
@@ -1420,7 +1449,7 @@ func (s *Server) StartRecording(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusInsufficientStorage, response.CodeDiskFull, err.Error())
 		return
 	}
-	defaultSegSec, maxDurSec := s.loadRecordingDurationSettings(r.Context(), uid)
+	defaultSegSec, splitSec, maxDurSec := s.loadRecordingDurationSettings(r.Context(), uid)
 	if req.SegmentSeconds < 60 {
 		req.SegmentSeconds = defaultSegSec
 	} else if req.SegmentSeconds > 86400 {
@@ -1498,7 +1527,7 @@ func (s *Server) StartRecording(w http.ResponseWriter, r *http.Request) {
 	maxConcurrentRec := 3
 	if err := tx.QueryRow(r.Context(), `
 		SELECT COUNT(*) FROM recording_sessions
-		WHERE user_id = $1::uuid AND status IN ('pending', 'queued', 'running', 'retrying')
+		WHERE user_id = $1::uuid AND status IN ('pending', 'queued', 'running', 'retrying') AND ended_at IS NULL
 	`, uid).Scan(&userActiveCount); err != nil {
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to verify active user recordings")
 		return
@@ -1542,6 +1571,7 @@ func (s *Server) StartRecording(w http.ResponseWriter, r *http.Request) {
 		"stream_quality":       req.StreamQuality,
 		"output_format":        req.OutputFormat,
 		"segment_seconds":      req.SegmentSeconds,
+		"split_seconds":        splitSec,
 		"max_duration_seconds": maxDurSec,
 	}); err != nil {
 		_, _ = s.DB.Pool.Exec(r.Context(), `
@@ -1633,20 +1663,24 @@ func (s *Server) StopRecording(w http.ResponseWriter, r *http.Request) {
 	response.OK(w, map[string]string{"stopped": id, "stage": stage})
 }
 
-// InternalGetRecordingMeta returns streamer_name and stream_title for media-worker filename/title formatting.
+// InternalGetRecordingMeta returns streamer metadata and snapshot settings for media-worker postprocessing.
 func (s *Server) InternalGetRecordingMeta(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !isValidUUID(id) {
 		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid recording session id")
 		return
 	}
-	var streamerName, streamTitle string
+	var streamerName, streamTitle, roomURL, roomID, avatarURL string
+	var rawPrefs json.RawMessage
 	err := s.DB.Pool.QueryRow(r.Context(), `
-		SELECT COALESCE(lr.streamer_name, ''), COALESCE(rs.stream_title, '')
+		SELECT COALESCE(lr.streamer_name, ''), COALESCE(rs.stream_title, ''),
+		       COALESCE(lr.room_url, ''), COALESCE(lr.room_id, ''), COALESCE(lr.avatar_url, ''),
+		       COALESCE(us.preferences, '{}'::jsonb)
 		FROM recording_sessions rs
 		LEFT JOIN live_rooms lr ON lr.id = rs.live_room_id
+		LEFT JOIN user_settings us ON us.user_id = rs.user_id
 		WHERE rs.id = $1::uuid
-	`, id).Scan(&streamerName, &streamTitle)
+	`, id).Scan(&streamerName, &streamTitle, &roomURL, &roomID, &avatarURL, &rawPrefs)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			response.Error(w, http.StatusNotFound, response.CodeNotFound, "recording session not found")
@@ -1655,10 +1689,34 @@ func (s *Server) InternalGetRecordingMeta(w http.ResponseWriter, r *http.Request
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to load recording metadata")
 		return
 	}
-	response.OK(w, map[string]string{
-		"streamer_name": streamerName,
-		"stream_title":  streamTitle,
-	})
+	snapshotCount := 6
+	var prefs map[string]any
+	if len(rawPrefs) > 0 {
+		if json.Unmarshal(rawPrefs, &prefs) == nil {
+			if v, ok := prefs["recording_snapshot_count"].(float64); ok && int(v) >= 0 {
+				snapshotCount = int(v)
+			}
+		}
+	}
+	aiCfg := parseAISnapshotConfig(prefs, s.Cfg.CredentialEncryptionKey)
+	out := map[string]any{
+		"streamer_name":  streamerName,
+		"stream_title":   streamTitle,
+		"room_url":       roomURL,
+		"room_id":        roomID,
+		"avatar_url":     avatarURL,
+		"snapshot_count": snapshotCount,
+	}
+	if aiCfg.Enabled && aiCfg.APIKey != "" && aiCfg.APIBase != "" && aiCfg.Model != "" {
+		out["ai_snapshot"] = map[string]any{
+			"enabled":  true,
+			"api_base": aiCfg.APIBase,
+			"api_key":  aiCfg.APIKey,
+			"model":    aiCfg.Model,
+			"prompt":   aiCfg.Prompt,
+		}
+	}
+	response.OK(w, out)
 }
 
 // ClearFinishedRecordings deletes all non-active recording session history rows without touching saved media files on disk.
