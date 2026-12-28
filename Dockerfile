@@ -22,7 +22,7 @@ COPY apps/recorder/ ./apps/recorder/
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/aclex-api ./apps/api/cmd/api \
  && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/aclex-recorder ./apps/recorder/cmd/recorder
 
-FROM python:3.11.10-slim-bookworm
+FROM python:3.11.18-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     WEB_STATIC_DIR=/app/web
