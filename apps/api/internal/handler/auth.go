@@ -86,7 +86,7 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 		s.Notifier.NotifySecurityAlert(u.ID, notify.SecurityAlertEvent{
 			Action:    "后台账号登录",
 			Username:  u.Username,
-			IP:        requestClientIP(r),
+			IP:        middleware.ClientIP(s.Cfg, r),
 			UserAgent: r.UserAgent(),
 		})
 	}
@@ -242,7 +242,7 @@ func (s *Server) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	if s.Notifier != nil {
 		s.Notifier.NotifySecurityAlert(uid, notify.SecurityAlertEvent{
 			Action:    "修改登录密码",
-			IP:        requestClientIP(r),
+			IP:        middleware.ClientIP(s.Cfg, r),
 			UserAgent: r.UserAgent(),
 		})
 	}
@@ -379,7 +379,7 @@ func (s *Server) CreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	if s.Notifier != nil {
 		s.Notifier.NotifySecurityAlert(uid, notify.SecurityAlertEvent{
 			Action:    "创建 API 密钥",
-			IP:        requestClientIP(r),
+			IP:        middleware.ClientIP(s.Cfg, r),
 			UserAgent: r.UserAgent(),
 			Detail:    "密钥名称：" + req.Name,
 		})
@@ -485,19 +485,25 @@ func (s *Server) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 		MaxConcurrentRecordings    int             `json:"max_concurrent_recordings"`
 		AutoDownloadCover          bool            `json:"auto_download_cover"`
 		AutoDownloadSubtitles      bool            `json:"auto_download_subtitles"`
-		StorageBackend             string          `json:"storage_backend"`
-		StorageDeleteLocal         bool            `json:"storage_delete_local"`
-		WebhookURL                 *string         `json:"webhook_url,omitempty"`
-		RecordingSegmentMinutes    int             `json:"recording_segment_minutes"`
-		RecordingSplitMinutes      int             `json:"recording_split_minutes"`
-		MaxRecordingMinutes        int             `json:"max_recording_minutes"`
-		RecordingSnapshotCount     int             `json:"recording_snapshot_count"`
-		AISnapshotEnabled          bool            `json:"ai_snapshot_enabled"`
-		AISnapshotAPIBase          string          `json:"ai_snapshot_api_base"`
-		AISnapshotModel            string          `json:"ai_snapshot_model"`
-		AISnapshotPrompt           string          `json:"ai_snapshot_prompt"`
-		AISnapshotHasAPIKey        bool            `json:"ai_snapshot_has_api_key"`
-		AISnapshotConfigured       bool            `json:"ai_snapshot_configured"`
+		StorageBackend              string          `json:"storage_backend"`
+		StorageDeleteLocal          bool            `json:"storage_delete_local"`
+		StoragePathTemplate         string          `json:"storage_path_template"`
+		AutoCleanSyncedDays         int             `json:"auto_clean_synced_days"`
+		WebhookURL                  *string         `json:"webhook_url,omitempty"`
+		WebhookFormat               string          `json:"webhook_format"`
+		RecordingSegmentMinutes     int             `json:"recording_segment_minutes"`
+		RecordingSplitMinutes       int             `json:"recording_split_minutes"`
+		MaxRecordingMinutes         int             `json:"max_recording_minutes"`
+		RecordingSnapshotCount      int             `json:"recording_snapshot_count"`
+		AISnapshotEnabled           bool            `json:"ai_snapshot_enabled"`
+		AISnapshotAPIBase           string          `json:"ai_snapshot_api_base"`
+		AISnapshotModel             string          `json:"ai_snapshot_model"`
+		AISnapshotPrompt            string          `json:"ai_snapshot_prompt"`
+		AISnapshotHasAPIKey         bool            `json:"ai_snapshot_has_api_key"`
+		AISnapshotConfigured        bool            `json:"ai_snapshot_configured"`
+		AISnapshotFallbackAPIBase   string          `json:"ai_snapshot_fallback_api_base"`
+		AISnapshotFallbackModel     string          `json:"ai_snapshot_fallback_model"`
+		AISnapshotFallbackHasAPIKey bool            `json:"ai_snapshot_fallback_has_api_key"`
 		ParserConcurrency          int             `json:"parser_concurrency"`
 		MediaWorkerConcurrency     int             `json:"media_worker_concurrency"`
 		S3Endpoint                 string          `json:"s3_endpoint"`
@@ -532,6 +538,15 @@ func (s *Server) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 		TelegramThreadID           string          `json:"telegram_thread_id"`
 		TelegramAPIBase            string          `json:"telegram_api_base"`
 		TelegramSilent             bool            `json:"telegram_silent"`
+		TGSendCoverPhoto           bool            `json:"tg_send_cover_photo"`
+		TGBotInteractiveEnabled    bool            `json:"tg_bot_interactive_enabled"`
+		NotifyQuietEnabled         bool            `json:"notify_quiet_enabled"`
+		NotifyQuietStart           string          `json:"notify_quiet_start"`
+		NotifyQuietEnd             string          `json:"notify_quiet_end"`
+		BarkEnabled                bool            `json:"bark_enabled"`
+		BarkServerURL              string          `json:"bark_server_url"`
+		BarkHasDeviceKey           bool            `json:"bark_has_device_key"`
+		BarkConfigured             bool            `json:"bark_configured"`
 		TGNotifyTaskFailed         bool            `json:"tg_notify_task_failed"`
 		TGNotifyUploadCompleted    bool            `json:"tg_notify_upload_completed"`
 		TGNotifyRecordingStarted   bool            `json:"tg_notify_recording_started"`
@@ -595,6 +610,12 @@ func (s *Server) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 				resp.MediaWorkerConcurrency = int(v)
 			}
 			resp.StorageDeleteLocal = readPrefBool(prefs, "storage_delete_local")
+			if v, ok := prefs["storage_path_template"].(string); ok {
+				resp.StoragePathTemplate = normalizeStoragePathTemplate(v)
+			}
+			if v, ok := prefs["auto_clean_synced_days"].(float64); ok && int(v) >= 0 && int(v) <= 3650 {
+				resp.AutoCleanSyncedDays = int(v)
+			}
 			if v, ok := prefs["openlist_url"].(string); ok {
 				resp.OpenListURL = strings.TrimRight(strings.TrimSpace(v), "/")
 			}
@@ -659,6 +680,9 @@ func (s *Server) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 	resp.AISnapshotPrompt = aiSnapCfg.Prompt
 	resp.AISnapshotHasAPIKey = aiSnapCfg.HasAPIKey
 	resp.AISnapshotConfigured = aiSnapCfg.configured()
+	resp.AISnapshotFallbackAPIBase = aiSnapCfg.FallbackAPIBase
+	resp.AISnapshotFallbackModel = aiSnapCfg.FallbackModel
+	resp.AISnapshotFallbackHasAPIKey = aiSnapCfg.FallbackHasAPIKey
 
 	tgCfg := notify.ParseConfig(prefs, s.Cfg.CredentialEncryptionKey)
 	resp.TelegramEnabled = tgCfg.Enabled
@@ -670,6 +694,16 @@ func (s *Server) GetUserSettings(w http.ResponseWriter, r *http.Request) {
 		resp.TelegramAPIBase = tgCfg.APIBase
 	}
 	resp.TelegramSilent = tgCfg.Silent
+	resp.TGSendCoverPhoto = tgCfg.SendCoverPhoto
+	resp.TGBotInteractiveEnabled = tgCfg.BotInteractive
+	resp.NotifyQuietEnabled = tgCfg.QuietEnabled
+	resp.NotifyQuietStart = tgCfg.QuietStart
+	resp.NotifyQuietEnd = tgCfg.QuietEnd
+	resp.BarkEnabled = tgCfg.BarkEnabled
+	resp.BarkServerURL = tgCfg.BarkServerURL
+	resp.BarkHasDeviceKey = tgCfg.HasBarkDeviceKey
+	resp.BarkConfigured = tgCfg.BarkConfigured()
+	resp.WebhookFormat = tgCfg.WebhookFormat
 	resp.TGNotifyTaskFailed = tgCfg.NotifyTaskFailed
 	resp.TGNotifyUploadCompleted = tgCfg.NotifyUploadCompleted
 	resp.TGNotifyRecordingStarted = tgCfg.NotifyRecordingStarted
@@ -700,19 +734,26 @@ type updateUserSettingsRequest struct {
 	MaxConcurrentRecordings    int     `json:"max_concurrent_recordings"`
 	AutoDownloadCover          bool    `json:"auto_download_cover"`
 	AutoDownloadSubtitles      bool    `json:"auto_download_subtitles"`
-	StorageBackend             string  `json:"storage_backend"`
-	StorageDeleteLocal         *bool   `json:"storage_delete_local"`
-	WebhookURL                 *string `json:"webhook_url"`
-	RecordingSegmentMinutes    *int    `json:"recording_segment_minutes"`
-	RecordingSplitMinutes      *int    `json:"recording_split_minutes"`
-	MaxRecordingMinutes        *int    `json:"max_recording_minutes"`
-	RecordingSnapshotCount     *int    `json:"recording_snapshot_count"`
-	AISnapshotEnabled          *bool   `json:"ai_snapshot_enabled"`
-	AISnapshotAPIBase          *string `json:"ai_snapshot_api_base"`
-	AISnapshotModel            *string `json:"ai_snapshot_model"`
-	AISnapshotPrompt           *string `json:"ai_snapshot_prompt"`
-	AISnapshotAPIKey           *string `json:"ai_snapshot_api_key"`
-	AISnapshotClearAPIKey      *bool   `json:"ai_snapshot_clear_api_key"`
+	StorageBackend                string  `json:"storage_backend"`
+	StorageDeleteLocal            *bool   `json:"storage_delete_local"`
+	StoragePathTemplate           *string `json:"storage_path_template"`
+	AutoCleanSyncedDays           *int    `json:"auto_clean_synced_days"`
+	WebhookURL                    *string `json:"webhook_url"`
+	WebhookFormat                 *string `json:"webhook_format"`
+	RecordingSegmentMinutes       *int    `json:"recording_segment_minutes"`
+	RecordingSplitMinutes         *int    `json:"recording_split_minutes"`
+	MaxRecordingMinutes           *int    `json:"max_recording_minutes"`
+	RecordingSnapshotCount        *int    `json:"recording_snapshot_count"`
+	AISnapshotEnabled             *bool   `json:"ai_snapshot_enabled"`
+	AISnapshotAPIBase             *string `json:"ai_snapshot_api_base"`
+	AISnapshotModel               *string `json:"ai_snapshot_model"`
+	AISnapshotPrompt              *string `json:"ai_snapshot_prompt"`
+	AISnapshotAPIKey              *string `json:"ai_snapshot_api_key"`
+	AISnapshotClearAPIKey         *bool   `json:"ai_snapshot_clear_api_key"`
+	AISnapshotFallbackAPIBase     *string `json:"ai_snapshot_fallback_api_base"`
+	AISnapshotFallbackModel       *string `json:"ai_snapshot_fallback_model"`
+	AISnapshotFallbackAPIKey      *string `json:"ai_snapshot_fallback_api_key"`
+	AISnapshotFallbackClearAPIKey *bool   `json:"ai_snapshot_fallback_clear_api_key"`
 	ParserConcurrency          *int    `json:"parser_concurrency"`
 	MediaWorkerConcurrency     *int    `json:"media_worker_concurrency"`
 	S3Endpoint                 *string `json:"s3_endpoint"`
@@ -742,6 +783,15 @@ type updateUserSettingsRequest struct {
 	TelegramThreadID           *string `json:"telegram_thread_id"`
 	TelegramAPIBase            *string `json:"telegram_api_base"`
 	TelegramSilent             *bool   `json:"telegram_silent"`
+	TGSendCoverPhoto           *bool   `json:"tg_send_cover_photo"`
+	TGBotInteractiveEnabled    *bool   `json:"tg_bot_interactive_enabled"`
+	NotifyQuietEnabled         *bool   `json:"notify_quiet_enabled"`
+	NotifyQuietStart           *string `json:"notify_quiet_start"`
+	NotifyQuietEnd             *string `json:"notify_quiet_end"`
+	BarkEnabled                *bool   `json:"bark_enabled"`
+	BarkServerURL              *string `json:"bark_server_url"`
+	BarkDeviceKey              *string `json:"bark_device_key"`
+	BarkClearDeviceKey         *bool   `json:"bark_clear_device_key"`
 	TGNotifyTaskFailed         *bool   `json:"tg_notify_task_failed"`
 	TGNotifyUploadCompleted    *bool   `json:"tg_notify_upload_completed"`
 	TGNotifyRecordingStarted   *bool   `json:"tg_notify_recording_started"`
@@ -945,6 +995,9 @@ func (s *Server) UpdateUserSettings(w http.ResponseWriter, r *http.Request) {
 		{req.OpenListUsername, 255}, {req.OpenListPassword, 1024}, {req.OpenListDefaultDir, 1024},
 		{req.TelegramBotToken, 512}, {req.TelegramChatID, 128}, {req.TelegramThreadID, 32}, {req.TelegramAPIBase, 512},
 		{req.AISnapshotAPIBase, 512}, {req.AISnapshotModel, 200}, {req.AISnapshotAPIKey, 512}, {req.AISnapshotPrompt, 1000},
+		{req.AISnapshotFallbackAPIBase, 512}, {req.AISnapshotFallbackModel, 200}, {req.AISnapshotFallbackAPIKey, 512},
+		{req.BarkServerURL, 512}, {req.BarkDeviceKey, 256}, {req.WebhookFormat, 32},
+		{req.NotifyQuietStart, 16}, {req.NotifyQuietEnd, 16}, {req.StoragePathTemplate, 64},
 		{req.TGDailySummaryTime, 16}, {req.TGTimezone, 64},
 	} {
 		if f.v != nil && utf8.RuneCountInString(*f.v) > f.max {
@@ -967,36 +1020,33 @@ func (s *Server) UpdateUserSettings(w http.ResponseWriter, r *http.Request) {
 			req.WebhookURL = &trimmed
 		}
 	}
-	segMinutes := 30
-	if req.RecordingSegmentMinutes != nil {
-		segMinutes = *req.RecordingSegmentMinutes
-		if segMinutes < 1 {
-			segMinutes = 1
-		} else if segMinutes > 1440 {
-			segMinutes = 1440
-		}
-	}
-	maxRecMinutes := 0
-	if req.MaxRecordingMinutes != nil {
-		maxRecMinutes = *req.MaxRecordingMinutes
-		if maxRecMinutes < 0 {
-			maxRecMinutes = 0
-		} else if maxRecMinutes > 1440 {
-			maxRecMinutes = 1440
-		}
-	}
 	// Global items (worker concurrency, shared S3) only take effect for
 	// admins; for other users they are ignored, not rejected. The prefs
-	// patch merges over the stored preferences, so omitting the global
-	// keys here also leaves any previously stored values untouched.
+	// patch merges over the stored preferences, so omitting optional fields
+	// leaves any previously stored values untouched.
 	global := buildGlobalSettingsUpdate(middleware.RoleFromContext(r.Context()), s.Cfg.CredentialEncryptionKey, &req)
 	if global.err != nil {
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "S3 密钥加密失败，请检查服务器加密密钥配置")
 		return
 	}
-	prefsMap := map[string]any{
-		"recording_segment_minutes": segMinutes,
-		"max_recording_minutes":     maxRecMinutes,
+	prefsMap := map[string]any{}
+	if req.RecordingSegmentMinutes != nil {
+		segMinutes := *req.RecordingSegmentMinutes
+		if segMinutes < 1 {
+			segMinutes = 1
+		} else if segMinutes > 1440 {
+			segMinutes = 1440
+		}
+		prefsMap["recording_segment_minutes"] = segMinutes
+	}
+	if req.MaxRecordingMinutes != nil {
+		maxRecMinutes := *req.MaxRecordingMinutes
+		if maxRecMinutes < 0 {
+			maxRecMinutes = 0
+		} else if maxRecMinutes > 1440 {
+			maxRecMinutes = 1440
+		}
+		prefsMap["max_recording_minutes"] = maxRecMinutes
 	}
 	if req.RecordingSplitMinutes != nil {
 		splitMinutes := *req.RecordingSplitMinutes
@@ -1011,6 +1061,8 @@ func (s *Server) UpdateUserSettings(w http.ResponseWriter, r *http.Request) {
 		snapCount := *req.RecordingSnapshotCount
 		if snapCount < 0 {
 			snapCount = 0
+		} else if snapCount > 60 {
+			snapCount = 60
 		}
 		prefsMap["recording_snapshot_count"] = snapCount
 	}
@@ -1045,8 +1097,54 @@ func (s *Server) UpdateUserSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		prefsMap["ai_snapshot_api_key_enc"] = enc
 	}
+	if req.AISnapshotFallbackAPIBase != nil {
+		rawFB := strings.TrimSpace(*req.AISnapshotFallbackAPIBase)
+		if rawFB == "" {
+			prefsMap["ai_snapshot_fallback_api_base"] = ""
+		} else {
+			cleanedFB, verr := validateAISnapshotAPIBase(r.Context(), rawFB, s.Cfg.AllowPrivateNetworkURLs)
+			if verr != nil {
+				response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "备用 "+verr.Error())
+				return
+			}
+			prefsMap["ai_snapshot_fallback_api_base"] = cleanedFB
+		}
+	}
+	if req.AISnapshotFallbackModel != nil {
+		prefsMap["ai_snapshot_fallback_model"] = strings.TrimSpace(*req.AISnapshotFallbackModel)
+	}
+	if req.AISnapshotFallbackClearAPIKey != nil && *req.AISnapshotFallbackClearAPIKey {
+		prefsMap["ai_snapshot_fallback_api_key_enc"] = ""
+	} else if req.AISnapshotFallbackAPIKey != nil && strings.TrimSpace(*req.AISnapshotFallbackAPIKey) != "" {
+		enc, encErr := notify.EncryptSecret(s.Cfg.CredentialEncryptionKey, strings.TrimSpace(*req.AISnapshotFallbackAPIKey))
+		if encErr != nil {
+			response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "备用 AI 模型 API Key 加密失败")
+			return
+		}
+		prefsMap["ai_snapshot_fallback_api_key_enc"] = enc
+	}
 	if req.StorageDeleteLocal != nil {
 		prefsMap["storage_delete_local"] = *req.StorageDeleteLocal
+	}
+	if req.StoragePathTemplate != nil {
+		prefsMap["storage_path_template"] = normalizeStoragePathTemplate(*req.StoragePathTemplate)
+	}
+	if req.AutoCleanSyncedDays != nil {
+		days := *req.AutoCleanSyncedDays
+		if days < 0 {
+			days = 0
+		} else if days > 3650 {
+			days = 3650
+		}
+		prefsMap["auto_clean_synced_days"] = days
+	}
+	if req.WebhookFormat != nil {
+		normFmt, ferr := notify.ValidateWebhookFormat(*req.WebhookFormat)
+		if ferr != nil {
+			response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, ferr.Error())
+			return
+		}
+		prefsMap["webhook_format"] = normFmt
 	}
 	if req.ShortcutSaveTo != nil {
 		raw := strings.ToLower(strings.TrimSpace(*req.ShortcutSaveTo))
@@ -1215,6 +1313,62 @@ func (s *Server) UpdateUserSettings(w http.ResponseWriter, r *http.Request) {
 	if req.TelegramSilent != nil {
 		prefsMap["telegram_silent"] = *req.TelegramSilent
 	}
+	if req.TGSendCoverPhoto != nil {
+		prefsMap["tg_send_cover_photo"] = *req.TGSendCoverPhoto
+	}
+	if req.TGBotInteractiveEnabled != nil {
+		prefsMap["tg_bot_interactive_enabled"] = *req.TGBotInteractiveEnabled
+	}
+	if req.NotifyQuietEnabled != nil {
+		prefsMap["notify_quiet_enabled"] = *req.NotifyQuietEnabled
+	}
+	if req.NotifyQuietStart != nil {
+		cleaned, verr := notify.ValidateDailyTime(*req.NotifyQuietStart)
+		if verr != nil {
+			response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "免打扰开始时间无效："+verr.Error())
+			return
+		}
+		prefsMap["notify_quiet_start"] = cleaned
+	}
+	if req.NotifyQuietEnd != nil {
+		cleaned, verr := notify.ValidateDailyTime(*req.NotifyQuietEnd)
+		if verr != nil {
+			response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "免打扰结束时间无效："+verr.Error())
+			return
+		}
+		prefsMap["notify_quiet_end"] = cleaned
+	}
+	if req.BarkEnabled != nil {
+		prefsMap["bark_enabled"] = *req.BarkEnabled
+	}
+	if req.BarkServerURL != nil {
+		rawBark := strings.TrimSpace(*req.BarkServerURL)
+		if rawBark == "" {
+			prefsMap["bark_server_url"] = ""
+		} else {
+			cleanedBark, verr := notify.ValidateBarkServerURL(r.Context(), rawBark, s.Cfg.AllowPrivateNetworkURLs)
+			if verr != nil {
+				response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, verr.Error())
+				return
+			}
+			prefsMap["bark_server_url"] = cleanedBark
+		}
+	}
+	if req.BarkClearDeviceKey != nil && *req.BarkClearDeviceKey {
+		prefsMap["bark_device_key_enc"] = ""
+	} else if req.BarkDeviceKey != nil && strings.TrimSpace(*req.BarkDeviceKey) != "" {
+		dk := strings.TrimSpace(*req.BarkDeviceKey)
+		if verr := notify.ValidateBarkDeviceKey(dk); verr != nil {
+			response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, verr.Error())
+			return
+		}
+		enc, encErr := notify.EncryptSecret(s.Cfg.CredentialEncryptionKey, dk)
+		if encErr != nil {
+			response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "Bark Device Key 加密失败")
+			return
+		}
+		prefsMap["bark_device_key_enc"] = enc
+	}
 	if req.TGNotifyTaskFailed != nil {
 		prefsMap["tg_notify_task_failed"] = *req.TGNotifyTaskFailed
 	}
@@ -1335,20 +1489,11 @@ func (s *Server) UpdateUserSettings(w http.ResponseWriter, r *http.Request) {
 	s.GetUserSettings(w, r)
 }
 
-func requestClientIP(r *http.Request) string {
-	for _, h := range []string{"CF-Connecting-IP", "X-Real-IP", "X-Forwarded-For"} {
-		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
-			if idx := strings.IndexByte(v, ','); idx > 0 {
-				v = strings.TrimSpace(v[:idx])
-			}
-			if v != "" {
-				return v
-			}
-		}
+func normalizeStoragePathTemplate(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case "{platform}/{streamer}", "{streamer}", "{platform}":
+		return strings.TrimSpace(raw)
+	default:
+		return ""
 	}
-	host := strings.TrimSpace(r.RemoteAddr)
-	if idx := strings.LastIndex(host, ":"); idx > 0 && !strings.Contains(host[idx:], "]") {
-		return host[:idx]
-	}
-	return host
 }

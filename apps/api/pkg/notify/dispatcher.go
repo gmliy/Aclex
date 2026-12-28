@@ -37,18 +37,19 @@ func NewDispatcher(cfg *config.Config, db *database.DB, q *queue.Client, logger 
 	}
 }
 
-func (d *Dispatcher) LoadUserConfig(ctx context.Context, userID string) (Config, error) {
+func (d *Dispatcher) LoadUserConfigWithWebhook(ctx context.Context, userID string) (Config, string, error) {
 	cfg := DefaultConfig()
 	if d == nil || d.DB == nil || d.DB.Pool == nil || strings.TrimSpace(userID) == "" {
-		return cfg, errors.New("dispatcher unavailable")
+		return cfg, "", errors.New("dispatcher unavailable")
 	}
 	var prefsRaw json.RawMessage
-	err := d.DB.Pool.QueryRow(ctx, `SELECT preferences FROM user_settings WHERE user_id = $1::uuid`, userID).Scan(&prefsRaw)
+	var webhookURL *string
+	err := d.DB.Pool.QueryRow(ctx, `SELECT preferences, webhook_url FROM user_settings WHERE user_id = $1::uuid`, userID).Scan(&prefsRaw, &webhookURL)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return cfg, nil
+			return cfg, "", nil
 		}
-		return cfg, err
+		return cfg, "", err
 	}
 	var prefs map[string]any
 	if len(prefsRaw) > 0 {
@@ -58,7 +59,16 @@ func (d *Dispatcher) LoadUserConfig(ctx context.Context, userID string) (Config,
 	if d.Cfg != nil {
 		encKey = d.Cfg.CredentialEncryptionKey
 	}
-	return ParseConfig(prefs, encKey), nil
+	wh := ""
+	if webhookURL != nil {
+		wh = strings.TrimSpace(*webhookURL)
+	}
+	return ParseConfig(prefs, encKey), wh, nil
+}
+
+func (d *Dispatcher) LoadUserConfig(ctx context.Context, userID string) (Config, error) {
+	cfg, _, err := d.LoadUserConfigWithWebhook(ctx, userID)
+	return cfg, err
 }
 
 func (d *Dispatcher) allowPrivate() bool {
@@ -83,15 +93,97 @@ func (d *Dispatcher) ClearDedupe(ctx context.Context, key string) {
 	_ = d.Queue.RDB.Del(ctx, "aclex:notify:dedupe:"+key).Err()
 }
 
+type sendOptions struct {
+	Urgent    bool
+	CoverPath string
+	Group     string
+}
+
+func (d *Dispatcher) deliverToChannels(ctx context.Context, userID string, cfg Config, webhookURL, htmlMsg string, opts sendOptions) error {
+	quietNow := !opts.Urgent && cfg.InQuietHours(time.Now())
+	effectiveSilent := cfg.Silent || quietNow
+
+	var firstErr error
+	delivered := 0
+
+	if cfg.Active() {
+		tgCfg := cfg
+		tgCfg.Silent = effectiveSilent
+		var err error
+		if cfg.SendCoverPhoto && strings.TrimSpace(opts.CoverPath) != "" {
+			err = SendTelegramPhoto(ctx, d.HTTPClient, tgCfg, d.allowPrivate(), opts.CoverPath, htmlMsg)
+		} else {
+			err = SendTelegramMessage(ctx, d.HTTPClient, tgCfg, d.allowPrivate(), htmlMsg)
+		}
+		if err != nil {
+			firstErr = err
+			if d.Logger != nil {
+				d.Logger.Warn("telegram notification failed", "user_id", userID, "error", err.Error())
+			}
+		} else {
+			delivered++
+		}
+	}
+
+	title, plainBody := PlainTextFromHTML(htmlMsg)
+	if cfg.BarkActive() {
+		if err := SendBarkNotification(ctx, d.HTTPClient, cfg, d.allowPrivate(), title, plainBody, opts.Group, effectiveSilent); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			if d.Logger != nil {
+				d.Logger.Warn("bark notification failed", "user_id", userID, "error", err.Error())
+			}
+		} else {
+			delivered++
+		}
+	}
+
+	// Formatted chat webhooks (Discord / Feishu / WeCom / DingTalk / ntfy) receive
+	// human-readable notifications for every enabled event. Generic JSON webhooks
+	// are handled by dispatchUserWebhook for task lifecycle events.
+	if webhookURL != "" && cfg.WebhookFormat != "" && cfg.WebhookFormat != "generic" {
+		secret := ""
+		ver := ""
+		if d.Cfg != nil {
+			secret = d.Cfg.WebhookSigningSecret
+			ver = d.Cfg.AppVersion
+		}
+		if err := SendFormattedWebhook(ctx, d.HTTPClient, webhookURL, cfg.WebhookFormat, secret, ver, title, plainBody, nil, d.allowPrivate()); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			if d.Logger != nil {
+				d.Logger.Warn("formatted webhook notification failed", "user_id", userID, "format", cfg.WebhookFormat, "error", err.Error())
+			}
+		} else {
+			delivered++
+		}
+	}
+
+	if delivered > 0 {
+		return nil
+	}
+	return firstErr
+}
+
 func (d *Dispatcher) sendAsync(userID, dedupeKey string, dedupeTTL time.Duration, check func(Config) bool, build func(Config) string) {
+	d.sendAsyncWithOpts(userID, dedupeKey, dedupeTTL, sendOptions{}, check, build)
+}
+
+func (d *Dispatcher) sendAsyncWithOpts(userID, dedupeKey string, dedupeTTL time.Duration, opts sendOptions, check func(Config) bool, build func(Config) string) {
 	if d == nil || d.DB == nil || strings.TrimSpace(userID) == "" {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
-		cfg, err := d.LoadUserConfig(ctx, userID)
-		if err != nil || !cfg.Active() {
+		cfg, webhookURL, err := d.LoadUserConfigWithWebhook(ctx, userID)
+		if err != nil {
+			return
+		}
+		hasFormattedWH := webhookURL != "" && cfg.WebhookFormat != "" && cfg.WebhookFormat != "generic"
+		if !cfg.AnyChannelActive() && !hasFormattedWH {
 			return
 		}
 		if check != nil && !check(cfg) {
@@ -101,13 +193,10 @@ func (d *Dispatcher) sendAsync(userID, dedupeKey string, dedupeTTL time.Duration
 			return
 		}
 		msg := build(cfg)
-		if err := SendTelegramMessage(ctx, d.HTTPClient, cfg, d.allowPrivate(), msg); err != nil {
+		if err := d.deliverToChannels(ctx, userID, cfg, webhookURL, msg, opts); err != nil {
 			// Release dedupe lock on transient send error if TTL is long (e.g. daily summary)
 			if dedupeKey != "" && dedupeTTL >= 12*time.Hour {
 				d.ClearDedupe(ctx, dedupeKey)
-			}
-			if d.Logger != nil {
-				d.Logger.Warn("telegram notification failed", "user_id", userID, "error", err.Error())
 			}
 		}
 	}()
@@ -118,7 +207,7 @@ func (d *Dispatcher) NotifyTaskFailed(userID string, ev TaskFailedEvent) {
 	if dedupeKey != "" {
 		dedupeKey = "fail:" + userID + ":" + dedupeKey
 	}
-	d.sendAsync(userID, dedupeKey, 5*time.Minute, func(c Config) bool {
+	d.sendAsyncWithOpts(userID, dedupeKey, 5*time.Minute, sendOptions{Group: "Aclex 告警"}, func(c Config) bool {
 		return c.NotifyTaskFailed
 	}, func(c Config) string {
 		return FormatTaskFailed(ev, c.Timezone)
@@ -126,7 +215,7 @@ func (d *Dispatcher) NotifyTaskFailed(userID string, ev TaskFailedEvent) {
 }
 
 func (d *Dispatcher) NotifyUploadCompleted(userID string, ev UploadCompletedEvent) {
-	d.sendAsync(userID, "", 0, func(c Config) bool {
+	d.sendAsyncWithOpts(userID, "", 0, sendOptions{CoverPath: ev.CoverPath, Group: "Aclex 转存"}, func(c Config) bool {
 		return c.NotifyUploadCompleted
 	}, func(c Config) string {
 		return FormatUploadCompleted(ev, c.Timezone)
@@ -134,7 +223,7 @@ func (d *Dispatcher) NotifyUploadCompleted(userID string, ev UploadCompletedEven
 }
 
 func (d *Dispatcher) NotifyRecordingStarted(userID string, ev RecordingStartedEvent) {
-	d.sendAsync(userID, "", 0, func(c Config) bool {
+	d.sendAsyncWithOpts(userID, "", 0, sendOptions{Group: "Aclex 录制"}, func(c Config) bool {
 		return c.NotifyRecordingStarted
 	}, func(c Config) string {
 		return FormatRecordingStarted(ev, c.Timezone)
@@ -142,7 +231,7 @@ func (d *Dispatcher) NotifyRecordingStarted(userID string, ev RecordingStartedEv
 }
 
 func (d *Dispatcher) NotifyRecordingCompleted(userID string, ev RecordingCompletedEvent) {
-	d.sendAsync(userID, "", 0, func(c Config) bool {
+	d.sendAsyncWithOpts(userID, "", 0, sendOptions{CoverPath: ev.CoverPath, Group: "Aclex 录制"}, func(c Config) bool {
 		return c.NotifyRecordingComplete
 	}, func(c Config) string {
 		return FormatRecordingCompleted(ev, c.Timezone)
@@ -150,7 +239,7 @@ func (d *Dispatcher) NotifyRecordingCompleted(userID string, ev RecordingComplet
 }
 
 func (d *Dispatcher) NotifyLiveOnline(userID string, ev LiveOnlineEvent) {
-	d.sendAsync(userID, "", 0, func(c Config) bool {
+	d.sendAsyncWithOpts(userID, "", 0, sendOptions{Group: "Aclex 直播"}, func(c Config) bool {
 		return c.NotifyLiveOnline
 	}, func(c Config) string {
 		return FormatLiveOnline(ev, c.Timezone)
@@ -159,12 +248,13 @@ func (d *Dispatcher) NotifyLiveOnline(userID string, ev LiveOnlineEvent) {
 
 func (d *Dispatcher) NotifyCookieExpired(userID string, ev CookieExpiredEvent) {
 	platform := strings.ToLower(strings.TrimSpace(ev.PlatformCode))
-	// Platforms that do not require Cookies must never trigger Cookie expiration alerts.
-	if !IsPlatformCookieRequired(platform) {
+	// Platforms that do not require Cookies only alert when an active configured
+	// cookie was explicitly detected as expired/invalid (ForceAlert == true).
+	if !ev.ForceAlert && !IsPlatformCookieRequired(platform) {
 		return
 	}
 	dedupeKey := fmt.Sprintf("cookie:%s:%s", userID, platform)
-	d.sendAsync(userID, dedupeKey, 6*time.Hour, func(c Config) bool {
+	d.sendAsyncWithOpts(userID, dedupeKey, 6*time.Hour, sendOptions{Group: "Aclex Cookie"}, func(c Config) bool {
 		return c.NotifyCookieExpired
 	}, func(c Config) string {
 		return FormatCookieExpired(ev, c.Timezone)
@@ -172,7 +262,7 @@ func (d *Dispatcher) NotifyCookieExpired(userID string, ev CookieExpiredEvent) {
 }
 
 func (d *Dispatcher) NotifySecurityAlert(userID string, ev SecurityAlertEvent) {
-	d.sendAsync(userID, "", 0, func(c Config) bool {
+	d.sendAsyncWithOpts(userID, "", 0, sendOptions{Urgent: true, Group: "Aclex 安全"}, func(c Config) bool {
 		return c.NotifySecurityAlert
 	}, func(c Config) string {
 		return FormatSecurityAlert(ev, c.Timezone)
@@ -185,30 +275,37 @@ func (d *Dispatcher) ClearCookieExpiredCooldown(ctx context.Context, userID, pla
 }
 
 func (d *Dispatcher) NotifyParseSaved(userID string, ev ParseSavedEvent) {
-	d.sendAsync(userID, "", 0, func(c Config) bool {
+	d.sendAsyncWithOpts(userID, "", 0, sendOptions{Group: "Aclex 解析"}, func(c Config) bool {
 		return c.NotifyParseSaved
 	}, func(c Config) string {
 		return FormatParseSaved(ev, c.Timezone)
 	})
 }
 
-// UserWithConfig pairs a user row with their parsed Telegram Config.
+// UserWithConfig pairs a user row with their parsed notification Config and Webhook URL.
 type UserWithConfig struct {
-	UserID string
-	Role   string
-	Config Config
+	UserID     string
+	Role       string
+	Config     Config
+	WebhookURL string
 }
 
-// ListTelegramEnabledUsers returns all users who have Telegram notifications enabled & configured.
+// ListTelegramEnabledUsers returns all users who have at least one active notification channel
+// (Telegram, Bark, or formatted chat Webhook).
 func (d *Dispatcher) ListTelegramEnabledUsers(ctx context.Context) ([]UserWithConfig, error) {
 	if d == nil || d.DB == nil || d.DB.Pool == nil {
 		return nil, nil
 	}
 	rows, err := d.DB.Pool.Query(ctx, `
-		SELECT u.id::text, u.role, us.preferences
+		SELECT u.id::text, u.role, us.preferences, us.webhook_url
 		FROM users u
 		JOIN user_settings us ON us.user_id = u.id
 		WHERE COALESCE((us.preferences->>'telegram_enabled')::boolean, false) = true
+		   OR COALESCE((us.preferences->>'bark_enabled')::boolean, false) = true
+		   OR (
+		       us.webhook_url IS NOT NULL AND us.webhook_url <> ''
+		       AND COALESCE(us.preferences->>'webhook_format', 'generic') NOT IN ('', 'generic')
+		   )
 	`)
 	if err != nil {
 		return nil, err
@@ -223,7 +320,8 @@ func (d *Dispatcher) ListTelegramEnabledUsers(ctx context.Context) ([]UserWithCo
 	for rows.Next() {
 		var uid, role string
 		var prefsRaw json.RawMessage
-		if err := rows.Scan(&uid, &role, &prefsRaw); err != nil {
+		var wh *string
+		if err := rows.Scan(&uid, &role, &prefsRaw, &wh); err != nil {
 			continue
 		}
 		var prefs map[string]any
@@ -231,8 +329,13 @@ func (d *Dispatcher) ListTelegramEnabledUsers(ctx context.Context) ([]UserWithCo
 			_ = json.Unmarshal(prefsRaw, &prefs)
 		}
 		cfg := ParseConfig(prefs, encKey)
-		if cfg.Active() {
-			out = append(out, UserWithConfig{UserID: uid, Role: role, Config: cfg})
+		whStr := ""
+		if wh != nil {
+			whStr = strings.TrimSpace(*wh)
+		}
+		hasFormattedWH := whStr != "" && cfg.WebhookFormat != "" && cfg.WebhookFormat != "generic"
+		if cfg.AnyChannelActive() || hasFormattedWH {
+			out = append(out, UserWithConfig{UserID: uid, Role: role, Config: cfg, WebhookURL: whStr})
 		}
 	}
 	return out, rows.Err()
@@ -256,9 +359,7 @@ func (d *Dispatcher) NotifySystemAlertAdmins(ctx context.Context, dedupeKey stri
 			continue
 		}
 		msg := build(u.Config)
-		if err := SendTelegramMessage(ctx, d.HTTPClient, u.Config, d.allowPrivate(), msg); err != nil && d.Logger != nil {
-			d.Logger.Warn("telegram system alert failed", "user_id", u.UserID, "error", err.Error())
-		}
+		_ = d.deliverToChannels(ctx, u.UserID, u.Config, u.WebhookURL, msg, sendOptions{Urgent: true, Group: "Aclex 系统"})
 	}
 }
 
@@ -291,10 +392,10 @@ func (d *Dispatcher) BuildDailySummary(ctx context.Context, userID, tz string, i
 		&ev.RecCompleted, &ev.RecFailed, &ev.RecTotalDurationSec, &ev.RecTotalSizeBytes,
 	)
 
-	// Currently active recordings
+	// Currently active recordings (exclude finalizing chunks where ended_at IS NOT NULL)
 	_ = d.DB.Pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM recording_sessions
-		WHERE user_id = $1::uuid AND status IN ('pending', 'queued', 'running', 'retrying')
+		WHERE user_id = $1::uuid AND status IN ('pending', 'queued', 'running', 'retrying') AND ended_at IS NULL
 	`, userID).Scan(&ev.RecActive)
 
 	// Uploads finished/failed today
@@ -327,9 +428,10 @@ func (d *Dispatcher) BuildDailySummary(ctx context.Context, userID, tz string, i
 		WHERE user_id = $1::uuid
 	`, userID).Scan(&ev.MonitoredRooms, &ev.LiveRoomsNow)
 
-	// Degraded platforms with user credentials (only Cookie-required platforms!)
+	// Degraded platforms with user credentials (cookie-required platforms or
+	// optional platforms whose saved cookie explicitly reported a cookie error)
 	rows, err := d.DB.Pool.Query(ctx, `
-		SELECT DISTINCT p.code
+		SELECT DISTINCT p.code, COALESCE(p.last_error, '')
 		FROM platforms p
 		JOIN platform_credentials pc ON pc.platform_id = p.id
 		WHERE pc.user_id = $1::uuid AND pc.is_active = TRUE
@@ -338,8 +440,8 @@ func (d *Dispatcher) BuildDailySummary(ctx context.Context, userID, tz string, i
 	`, userID)
 	if err == nil {
 		for rows.Next() {
-			var code string
-			if rows.Scan(&code) == nil && code != "" && IsPlatformCookieRequired(code) {
+			var code, lastErr string
+			if rows.Scan(&code, &lastErr) == nil && code != "" && (IsPlatformCookieRequired(code) || IsCookieErrorText(lastErr)) {
 				ev.ExpiredCookiePlats = append(ev.ExpiredCookiePlats, code)
 			}
 		}
@@ -419,13 +521,13 @@ func (d *Dispatcher) CheckAndSendScheduledDailySummaries(ctx context.Context, st
 			continue
 		}
 		msg := FormatDailySummary(ev, u.Config.Timezone)
-		if sErr := SendTelegramMessage(ctx, d.HTTPClient, u.Config, d.allowPrivate(), msg); sErr != nil {
+		if sErr := d.deliverToChannels(ctx, u.UserID, u.Config, u.WebhookURL, msg, sendOptions{Group: "Aclex 每日汇总"}); sErr != nil {
 			d.ClearDedupe(ctx, dedupeKey)
 			if d.Logger != nil {
 				d.Logger.Warn("scheduled daily summary failed", "user_id", u.UserID, "error", sErr.Error())
 			}
 		} else if d.Logger != nil {
-			d.Logger.Info("sent scheduled telegram daily summary", "user_id", u.UserID, "date", dateKey)
+			d.Logger.Info("sent scheduled daily summary", "user_id", u.UserID, "date", dateKey)
 		}
 	}
 }

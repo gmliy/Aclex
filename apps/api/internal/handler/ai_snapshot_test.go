@@ -96,3 +96,31 @@ func TestBuildAISnapshotTestImageDataURL(t *testing.T) {
 		t.Fatalf("expected 64x64 test image, got %dx%d", b.Dx(), b.Dy())
 	}
 }
+
+func TestV040AISnapshotThinkingAndFallbackConfig(t *testing.T) {
+	if !shouldDisableThinking("https://integrate.api.nvidia.com/v1", "qwen/qwen4-35b-a3b") {
+		t.Fatalf("expected qwen thinking disabled")
+	}
+	if !shouldDisableThinking("https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flash") {
+		t.Fatalf("expected glm thinking disabled")
+	}
+	if shouldDisableThinking("https://integrate.api.nvidia.com/v1", "google/gemma-3-12b-it") {
+		t.Fatalf("gemma must not send chat_template_kwargs")
+	}
+	if !isGeminiOpenAICompat("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash") {
+		t.Fatalf("expected gemini openai compat detected")
+	}
+
+	raw, _ := json.Marshal(map[string]any{
+		"ai_snapshot_fallback_api_key":     "fb-plain-secret",
+		"ai_snapshot_fallback_api_key_enc": "fb-enc-blob",
+		"bark_device_key":                  "bark-plain",
+		"bark_device_key_enc":              "bark-enc",
+	})
+	sanitized := string(sanitizePreferencesForResponse(raw))
+	for _, secret := range []string{"fb-plain-secret", "fb-enc-blob", "bark-plain", "bark-enc"} {
+		if strings.Contains(sanitized, secret) {
+			t.Fatalf("secret %q leaked in sanitized preferences: %s", secret, sanitized)
+		}
+	}
+}

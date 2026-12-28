@@ -15,7 +15,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 
 const OUT = process.argv[2] || "docs/screenshots";
-const BASE = process.env.BASE_URL || "http://127.0.0.1:3000";
+const BASE = process.env.BASE_URL || "http://127.0.0.1:8080";
 const USER = process.env.ADMIN_USERNAME || "admin";
 const PASS = process.env.ADMIN_PASSWORD || "";
 

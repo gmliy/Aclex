@@ -198,6 +198,62 @@ def _parse_live_cookies(cookie_file: Optional[str]) -> Tuple[Dict[str, str], boo
     return cookies, has_live_auth
 
 
+def get_cookie_pool_status(labeled_cookie_files: List[Tuple[str, str]]) -> Dict[str, Any]:
+    """Return a non-sensitive per-account cooldown & captcha status snapshot
+    for the user's Kuaishou live cookie pool.
+    """
+    now = time.monotonic()
+    items: List[Dict[str, Any]] = []
+    active_count = 0
+    cooldown_count = 0
+    captcha_count = 0
+    for label, cf in labeled_cookie_files:
+        ck, has_auth = _parse_live_cookies(cf)
+        if not has_auth or not ck:
+            items.append(
+                {
+                    "label": label,
+                    "has_live_auth": False,
+                    "status": "no_live_auth",
+                    "cooldown_remaining_seconds": 0,
+                    "captcha_remaining_seconds": 0,
+                }
+            )
+            continue
+        sig = hashlib.sha256(
+            json.dumps(sorted(ck.items()), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+        cap_rem = max(0, int(_KS_COOKIE_CAPTCHA_UNTIL.get(sig, 0.0) - now))
+        cd_rem = max(0, int(_KS_COOLDOWN_BY_COOKIE.get(sig, 0.0) - now))
+        if cap_rem > 0:
+            status = "captcha_cooldown"
+            captcha_count += 1
+        elif cd_rem > 0:
+            status = "rate_limit_cooldown"
+            cooldown_count += 1
+        else:
+            status = "active"
+            active_count += 1
+        items.append(
+            {
+                "label": label,
+                "has_live_auth": True,
+                "status": status,
+                "cooldown_remaining_seconds": max(cd_rem, cap_rem),
+                "captcha_remaining_seconds": cap_rem,
+            }
+        )
+    anon_rem = max(0, int(_KS_ANON_BLOCKED_UNTIL - now))
+    return {
+        "total": len(items),
+        "active": active_count,
+        "rate_limited": cooldown_count,
+        "captcha_blocked": captcha_count,
+        "anon_blocked_remaining_seconds": anon_rem,
+        "accounts": items,
+    }
+
+
 def _select_kuaishou_stream(live_stream: Dict[str, Any], quality: str = "best") -> Optional[str]:
     if not isinstance(live_stream, dict):
         return None

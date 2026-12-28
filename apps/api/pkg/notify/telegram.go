@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -24,14 +26,17 @@ import (
 
 const (
 	DefaultTelegramAPIBase = "https://api.telegram.org"
+	DefaultBarkServerURL   = "https://api.day.app"
 	DefaultDailyTime       = "22:00"
+	DefaultQuietStart      = "23:00"
+	DefaultQuietEnd        = "08:00"
 	DefaultTimezone        = "Asia/Shanghai"
 	DefaultDiskAlertGB     = 5
 	DefaultDiskAlertPct    = 90
 	DefaultCookieCheckHrs  = 8
 )
 
-// Config holds a user's Telegram notification configuration and granular switches.
+// Config holds a user's notification configuration (Telegram, Bark, Webhook format) and granular switches.
 type Config struct {
 	Enabled                 bool
 	BotToken                string // decrypted, memory only; never logged or returned
@@ -40,12 +45,22 @@ type Config struct {
 	ThreadID                string // optional message_thread_id for forum supergroups
 	APIBase                 string // defaults to https://api.telegram.org
 	Silent                  bool   // disable_notification
+	SendCoverPhoto          bool   // default true: attach local cover JPEG on recording/upload completion
+	BotInteractive          bool   // default false: enable two-way Telegram Bot command polling
+	QuietEnabled            bool   // default false: mute non-urgent notifications during quiet hours
+	QuietStart              string // HH:MM in Timezone, default 23:00
+	QuietEnd                string // HH:MM in Timezone, default 08:00
+	BarkEnabled             bool   // default false: push notifications via Bark
+	BarkServerURL           string // defaults to https://api.day.app
+	BarkDeviceKey           string // decrypted, memory only; never logged or returned
+	HasBarkDeviceKey        bool
+	WebhookFormat           string // generic | discord | feishu | wecom | dingtalk | ntfy
 	NotifyTaskFailed        bool   // default true: recording error, merge/transcode failure, upload failure
 	NotifyUploadCompleted   bool   // default true: full pipeline (record -> merge -> upload) or manual upload done
 	NotifyRecordingStarted  bool   // default false: stream recording actually started
 	NotifyRecordingComplete bool   // default false: local recording + merge finished
 	NotifyLiveOnline        bool   // default false: monitored room transitioned to live
-	NotifyCookieExpired     bool   // default true: cookie expired/invalid detected (cookie-required platforms only)
+	NotifyCookieExpired     bool   // default true: cookie expired/invalid detected
 	NotifySystemAlert       bool   // default true: recorder/worker down & low disk space
 	NotifyDailySummary      bool   // default true: scheduled daily summary
 	NotifySecurityAlert     bool   // default true: admin login, password change, API key creation
@@ -54,13 +69,21 @@ type Config struct {
 	Timezone                string // IANA tz, default Asia/Shanghai
 	DiskAlertThresholdGB    int    // alert when free space < N GB (0 = disabled), default 5
 	DiskAlertThresholdPct   int    // alert when used % >= N% (0 = disabled), default 90
-	CookieCheckIntervalHrs  int    // periodic background cookie check hours (0 = disabled), default 6
+	CookieCheckIntervalHrs  int    // periodic background cookie check hours (0 = disabled), default 8
 }
 
 func DefaultConfig() Config {
 	return Config{
 		Enabled:                 false,
 		APIBase:                 DefaultTelegramAPIBase,
+		SendCoverPhoto:          true,
+		BotInteractive:          false,
+		QuietEnabled:            false,
+		QuietStart:              DefaultQuietStart,
+		QuietEnd:                DefaultQuietEnd,
+		BarkEnabled:             false,
+		BarkServerURL:           DefaultBarkServerURL,
+		WebhookFormat:           "generic",
 		NotifyTaskFailed:        true,
 		NotifyUploadCompleted:   true,
 		NotifyRecordingStarted:  false,
@@ -85,6 +108,60 @@ func (c Config) Configured() bool {
 
 func (c Config) Active() bool {
 	return c.Enabled && c.Configured()
+}
+
+func (c Config) BarkConfigured() bool {
+	return strings.TrimSpace(c.BarkDeviceKey) != ""
+}
+
+func (c Config) BarkActive() bool {
+	return c.BarkEnabled && c.BarkConfigured()
+}
+
+func (c Config) AnyChannelActive() bool {
+	return c.Active() || c.BarkActive()
+}
+
+// InQuietHours reports whether now (evaluated in c.Timezone) falls inside
+// the configured quiet-hours window [QuietStart, QuietEnd).
+func (c Config) InQuietHours(now time.Time) bool {
+	if !c.QuietEnabled {
+		return false
+	}
+	sh, sm, ok1 := parseHHMM(c.QuietStart)
+	eh, em, ok2 := parseHHMM(c.QuietEnd)
+	if !ok1 || !ok2 {
+		return false
+	}
+	startMins := sh*60 + sm
+	endMins := eh*60 + em
+	if startMins == endMins {
+		return false
+	}
+	loc, err := time.LoadLocation(c.Timezone)
+	if err != nil || loc == nil {
+		loc = time.FixedZone("CST", 8*3600)
+	}
+	localNow := now.In(loc)
+	curMins := localNow.Hour()*60 + localNow.Minute()
+	if startMins < endMins {
+		return curMins >= startMins && curMins < endMins
+	}
+	// Overnight window (e.g. 23:00 -> 08:00)
+	return curMins >= startMins || curMins < endMins
+}
+
+func parseHHMM(raw string) (int, int, bool) {
+	parts := strings.Split(strings.TrimSpace(raw), ":")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	h, err1 := strconv.Atoi(parts[0])
+	m, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+		return 0, 0, false
+	}
+	return h, m, true
 }
 
 // EncryptSecret encrypts a secret string as base64(nonce || ciphertext) with AES-256-GCM.
@@ -181,6 +258,36 @@ func ParseConfig(prefs map[string]any, encKey string) Config {
 		cfg.APIBase = strings.TrimRight(apiBase, "/")
 	}
 	cfg.Silent = readBoolDefault(prefs, "telegram_silent", false)
+	cfg.SendCoverPhoto = readBoolDefault(prefs, "tg_send_cover_photo", true)
+	cfg.BotInteractive = readBoolDefault(prefs, "tg_bot_interactive_enabled", false)
+	cfg.QuietEnabled = readBoolDefault(prefs, "notify_quiet_enabled", false)
+	if qs := readStr(prefs, "notify_quiet_start"); qs != "" {
+		if cleaned, err := ValidateDailyTime(qs); err == nil {
+			cfg.QuietStart = cleaned
+		}
+	}
+	if qe := readStr(prefs, "notify_quiet_end"); qe != "" {
+		if cleaned, err := ValidateDailyTime(qe); err == nil {
+			cfg.QuietEnd = cleaned
+		}
+	}
+	cfg.BarkEnabled = readBoolDefault(prefs, "bark_enabled", false)
+	if bs := readStr(prefs, "bark_server_url"); bs != "" {
+		cfg.BarkServerURL = strings.TrimRight(bs, "/")
+	}
+	if enc := readStr(prefs, "bark_device_key_enc"); enc != "" {
+		cfg.HasBarkDeviceKey = true
+		if encKey != "" {
+			if dec, err := DecryptSecret(encKey, enc); err == nil {
+				cfg.BarkDeviceKey = strings.TrimSpace(dec)
+			}
+		}
+	}
+	if wf := strings.ToLower(readStr(prefs, "webhook_format")); wf != "" {
+		if norm, err := ValidateWebhookFormat(wf); err == nil {
+			cfg.WebhookFormat = norm
+		}
+	}
 	if enc := readStr(prefs, "telegram_bot_token_enc"); enc != "" {
 		cfg.HasBotToken = true
 		if encKey != "" {
@@ -419,34 +526,188 @@ func SendTelegramMessage(ctx context.Context, client *http.Client, cfg Config, a
 		Host:   parsedBase.Host,
 		Path:   strings.TrimRight(parsedBase.Path, "/") + "/bot" + url.PathEscape(cleanToken) + "/sendMessage",
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL.String(), bytes.NewReader(body))
-	if err != nil {
-		return errors.New(sanitizeTokenErr(err, cleanToken))
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Aclex-Telegram-Notifier")
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return errors.New("Telegram 请求失败：" + sanitizeTokenErr(err, cleanToken))
-	}
-	defer resp.Body.Close()
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL.String(), bytes.NewReader(body))
+		if err != nil {
+			return errors.New(sanitizeTokenErr(err, cleanToken))
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "Aclex-Telegram-Notifier")
 
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
-	var tgResp struct {
-		OK          bool   `json:"ok"`
-		ErrorCode   int    `json:"error_code"`
-		Description string `json:"description"`
-	}
-	_ = json.Unmarshal(respBytes, &tgResp)
-	if resp.StatusCode >= 400 || !tgResp.OK {
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = errors.New("Telegram 请求失败：" + sanitizeTokenErr(err, cleanToken))
+			if attempt < maxAttempts && ctx.Err() == nil {
+				backoff := time.Duration(1<<uint(attempt-1)) * time.Second
+				select {
+				case <-ctx.Done():
+					return lastErr
+				case <-time.After(backoff):
+					continue
+				}
+			}
+			return lastErr
+		}
+		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+		_ = resp.Body.Close()
+
+		var tgResp struct {
+			OK          bool   `json:"ok"`
+			ErrorCode   int    `json:"error_code"`
+			Description string `json:"description"`
+			Parameters  struct {
+				RetryAfter int `json:"retry_after"`
+			} `json:"parameters"`
+		}
+		_ = json.Unmarshal(respBytes, &tgResp)
+		if resp.StatusCode < 400 && tgResp.OK {
+			return nil
+		}
 		desc := strings.TrimSpace(tgResp.Description)
 		if desc == "" {
 			desc = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		return fmt.Errorf("Telegram 推送失败：%s", sanitizeTokenErr(errors.New(desc), cfg.BotToken))
+		lastErr = fmt.Errorf("Telegram 推送失败：%s", sanitizeTokenErr(errors.New(desc), cfg.BotToken))
+		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		if retryable && attempt < maxAttempts && ctx.Err() == nil {
+			wait := time.Duration(1<<uint(attempt-1)) * time.Second
+			if resp.StatusCode == http.StatusTooManyRequests && tgResp.Parameters.RetryAfter > 0 {
+				ra := tgResp.Parameters.RetryAfter
+				if ra > 10 {
+					ra = 10
+				}
+				wait = time.Duration(ra) * time.Second
+			}
+			select {
+			case <-ctx.Done():
+				return lastErr
+			case <-time.After(wait):
+				continue
+			}
+		}
+		return lastErr
 	}
-	return nil
+	return lastErr
+}
+
+// SendTelegramPhoto uploads a local cover image with an HTML caption via sendPhoto,
+// falling back automatically to SendTelegramMessage if the photo is missing,
+// oversized (>10MB), or rejected by Telegram.
+func SendTelegramPhoto(ctx context.Context, client *http.Client, cfg Config, allowPrivate bool, photoPath, htmlCaption string) error {
+	photoPath = strings.TrimSpace(photoPath)
+	if photoPath == "" {
+		return SendTelegramMessage(ctx, client, cfg, allowPrivate, htmlCaption)
+	}
+	info, err := os.Stat(photoPath)
+	if err != nil || info.IsDir() || info.Size() == 0 || info.Size() > 10<<20 {
+		return SendTelegramMessage(ctx, client, cfg, allowPrivate, htmlCaption)
+	}
+	photoData, err := os.ReadFile(photoPath)
+	if err != nil || len(photoData) == 0 {
+		return SendTelegramMessage(ctx, client, cfg, allowPrivate, htmlCaption)
+	}
+	if err := ValidateBotToken(cfg.BotToken); err != nil {
+		return err
+	}
+	if err := ValidateChatID(cfg.ChatID); err != nil {
+		return err
+	}
+	apiBase, err := ValidateAPIBase(ctx, cfg.APIBase, allowPrivate)
+	if err != nil {
+		return err
+	}
+	if client == nil {
+		client = NewTelegramHTTPClient(allowPrivate)
+	}
+
+	// Telegram sendPhoto caption limit is 1024 characters; fall back to text message if longer.
+	caption := htmlCaption
+	if utf8.RuneCountInString(caption) > 1000 {
+		return SendTelegramMessage(ctx, client, cfg, allowPrivate, htmlCaption)
+	}
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("chat_id", strings.TrimSpace(cfg.ChatID))
+	_ = mw.WriteField("caption", caption)
+	_ = mw.WriteField("parse_mode", "HTML")
+	if cfg.Silent {
+		_ = mw.WriteField("disable_notification", "true")
+	}
+	if tid := strings.TrimSpace(cfg.ThreadID); tid != "" {
+		if n, convErr := strconv.Atoi(tid); convErr == nil && n > 0 {
+			_ = mw.WriteField("message_thread_id", strconv.Itoa(n))
+		}
+	}
+	fname := filepath.Base(photoPath)
+	if fname == "" || fname == "." || fname == "/" {
+		fname = "cover.jpg"
+	}
+	part, err := mw.CreateFormFile("photo", fname)
+	if err != nil {
+		return SendTelegramMessage(ctx, client, cfg, allowPrivate, htmlCaption)
+	}
+	if _, err := part.Write(photoData); err != nil {
+		return SendTelegramMessage(ctx, client, cfg, allowPrivate, htmlCaption)
+	}
+	_ = mw.Close()
+
+	cleanToken := strings.TrimSpace(cfg.BotToken)
+	parsedBase, err := url.Parse(apiBase)
+	if err != nil {
+		return errors.New("Telegram API 地址无效")
+	}
+	reqURL := &url.URL{
+		Scheme: parsedBase.Scheme,
+		Host:   parsedBase.Host,
+		Path:   strings.TrimRight(parsedBase.Path, "/") + "/bot" + url.PathEscape(cleanToken) + "/sendPhoto",
+	}
+
+	bodyBytes := buf.Bytes()
+	ct := mw.FormDataContentType()
+	for attempt := 1; attempt <= 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL.String(), bytes.NewReader(bodyBytes))
+		if err != nil {
+			break
+		}
+		req.Header.Set("Content-Type", ct)
+		req.Header.Set("User-Agent", "Aclex-Telegram-Notifier")
+		resp, err := client.Do(req)
+		if err != nil {
+			if attempt < 2 && ctx.Err() == nil {
+				select {
+				case <-ctx.Done():
+					break
+				case <-time.After(time.Second):
+					continue
+				}
+			}
+			break
+		}
+		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+		_ = resp.Body.Close()
+		var tgResp struct {
+			OK bool `json:"ok"`
+		}
+		_ = json.Unmarshal(respBytes, &tgResp)
+		if resp.StatusCode < 400 && tgResp.OK {
+			return nil
+		}
+		if (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500) && attempt < 2 && ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				break
+			case <-time.After(time.Second):
+				continue
+			}
+		}
+		break
+	}
+	// Graceful fallback: deliver the full text notification so no alert is lost.
+	return SendTelegramMessage(ctx, client, cfg, allowPrivate, htmlCaption)
 }
 
 // --- Formatting helpers ---
@@ -476,6 +737,8 @@ func PlatformDisplayName(code string) string {
 		return "虎牙"
 	case "douyu":
 		return "斗鱼"
+	case "huya":
+		return "虎牙"
 	case "yy":
 		return "YY直播"
 	case "netease_cc":
@@ -644,6 +907,7 @@ type UploadCompletedEvent struct {
 	RemotePath      string
 	DeleteLocal     bool
 	FileName        string
+	CoverPath       string
 }
 
 func FormatUploadCompleted(ev UploadCompletedEvent, tz string) string {
@@ -724,6 +988,7 @@ type RecordingCompletedEvent struct {
 	FileSizeBytes   int64
 	FileName        string
 	AutoUploading   bool
+	CoverPath       string
 }
 
 func FormatRecordingCompleted(ev RecordingCompletedEvent, tz string) string {
@@ -791,6 +1056,7 @@ type CookieExpiredEvent struct {
 	Account      string
 	Reason       string
 	Source       string // "定时巡检" / "健康检查" / "任务运行"
+	ForceAlert   bool   // true when an active configured cookie on an optional platform explicitly expired
 }
 
 func FormatCookieExpired(ev CookieExpiredEvent, tz string) string {

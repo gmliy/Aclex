@@ -27,6 +27,23 @@ import { useViewMode, ViewModeToggle } from "@/components/ui/view-mode-toggle";
 // Must stay in sync with maxPlatformCredentials in apps/api/internal/handler/platforms.go.
 const MAX_COOKIE_POOL = 8;
 
+interface KuaishouPoolAccount {
+  label: string;
+  has_live_auth: boolean;
+  status: "active" | "captcha_cooldown" | "rate_limit_cooldown" | "no_live_auth";
+  cooldown_remaining_seconds: number;
+  captcha_remaining_seconds: number;
+}
+
+interface KuaishouPoolStatus {
+  total: number;
+  active: number;
+  rate_limited: number;
+  captcha_blocked: number;
+  anon_blocked_remaining_seconds: number;
+  accounts: KuaishouPoolAccount[];
+}
+
 interface PlatformCredential {
   label: string;
   credential_type: string;
@@ -74,6 +91,7 @@ export default function PlatformsPage() {
   const [savingCookie, setSavingCookie] = useState(false);
   const [busyCode, setBusyCode] = useState<string | null>(null);
   const [cookieCredentials, setCookieCredentials] = useState<PlatformCredential[]>([]);
+  const [ksPoolStatus, setKsPoolStatus] = useState<KuaishouPoolStatus | null>(null);
   const [cookieLabel, setCookieLabel] = useState("default");
   const [deletingLabel, setDeletingLabel] = useState<string | null>(null);
   const [batchChecking, setBatchChecking] = useState(false);
@@ -219,6 +237,16 @@ export default function PlatformsPage() {
     } catch {
       setCookieCredentials([]);
     }
+    if (code === "kuaishou") {
+      try {
+        const poolRes = await apiFetch<KuaishouPoolStatus>("/api/v1/platforms/kuaishou/cookie-pool");
+        setKsPoolStatus(poolRes.data || null);
+      } catch {
+        setKsPoolStatus(null);
+      }
+    } else {
+      setKsPoolStatus(null);
+    }
   };
 
   const openCookieEditor = async (p: Platform) => {
@@ -237,6 +265,7 @@ export default function PlatformsPage() {
     setCookieLabel("default");
     setUploadedFileName(null);
     setCookieCredentials([]);
+    setKsPoolStatus(null);
     setDeletingLabel(null);
   };
 
@@ -726,31 +755,66 @@ export default function PlatformsPage() {
                     <span className="text-xs font-semibold text-fg-secondary uppercase tracking-wider">
                       {t("已保存的 Cookie 账号", "Saved cookie accounts")}
                     </span>
-                    {cookieCredentials.length >= MAX_COOKIE_POOL && (
-                      <span className="text-xs text-fg-muted">{t("已达上限", "Limit reached")}</span>
-                    )}
-                  </div>
-                  {cookieCredentials.map((c) => (
-                    <div
-                      key={c.label}
-                      className="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-border-subtle bg-bg-secondary text-xs"
-                    >
-                      <span className="flex-1 truncate font-mono">{c.label}</span>
-                      <span className="text-[10px] text-fg-muted">{c.credential_type}</span>
-                      <span className="text-[10px]">
-                        {c.is_active ? t("启用", "Active") : t("禁用", "Inactive")}
-                      </span>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => deleteCookie(c.label)}
-                        disabled={deletingLabel === c.label || savingCookie}
-                      >
-                        {deletingLabel === c.label ? t("删除中…", "Deleting…") : t("删除", "Delete")}
-                      </Button>
+                    <div className="flex items-center gap-2">
+                      {editingCode === "kuaishou" && ksPoolStatus && (
+                        <span className="text-[11px] text-fg-muted tabular-nums">
+                          {t(
+                            `可用 ${ksPoolStatus.active} · 限流 ${ksPoolStatus.rate_limited} · 滑块 ${ksPoolStatus.captcha_blocked}`,
+                            `Active ${ksPoolStatus.active} · Limited ${ksPoolStatus.rate_limited} · Captcha ${ksPoolStatus.captcha_blocked}`
+                          )}
+                        </span>
+                      )}
+                      {cookieCredentials.length >= MAX_COOKIE_POOL && (
+                        <span className="text-xs text-fg-muted">{t("已达上限", "Limit reached")}</span>
+                      )}
                     </div>
-                  ))}
+                  </div>
+                  {cookieCredentials.map((c) => {
+                    const ksAcc = editingCode === "kuaishou"
+                      ? ksPoolStatus?.accounts?.find((a) => a.label === c.label)
+                      : undefined;
+                    return (
+                      <div
+                        key={c.label}
+                        className="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-border-subtle bg-bg-secondary text-xs"
+                      >
+                        <span className="flex-1 truncate font-mono">{c.label}</span>
+                        {ksAcc && (
+                          <span
+                            className={cn(
+                              "inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium tabular-nums",
+                              ksAcc.status === "active"
+                                ? "bg-status-success-bg text-status-success"
+                                : ksAcc.status === "captcha_cooldown"
+                                ? "bg-status-danger-bg text-status-danger"
+                                : "bg-status-warning-bg text-status-warning"
+                            )}
+                          >
+                            {ksAcc.status === "active"
+                              ? t("池内可用", "Ready")
+                              : ksAcc.status === "captcha_cooldown"
+                              ? t(`滑块冷却 ${ksAcc.captcha_remaining_seconds}s`, `Captcha ${ksAcc.captcha_remaining_seconds}s`)
+                              : ksAcc.status === "rate_limit_cooldown"
+                              ? t(`限流冷却 ${ksAcc.cooldown_remaining_seconds}s`, `Cooldown ${ksAcc.cooldown_remaining_seconds}s`)
+                              : t("缺少直播登录态", "No live auth")}
+                          </span>
+                        )}
+                        <span className="text-[10px] text-fg-muted">{c.credential_type}</span>
+                        <span className="text-[10px]">
+                          {c.is_active ? t("启用", "Active") : t("禁用", "Inactive")}
+                        </span>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => deleteCookie(c.label)}
+                          disabled={deletingLabel === c.label || savingCookie}
+                        >
+                          {deletingLabel === c.label ? t("删除中…", "Deleting…") : t("删除", "Delete")}
+                        </Button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </form>

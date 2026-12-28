@@ -66,12 +66,16 @@ func buildAISnapshotTestImageDataURL() string {
 }
 
 type aiSnapshotConfig struct {
-	Enabled   bool
-	APIBase   string
-	Model     string
-	APIKey    string
-	HasAPIKey bool
-	Prompt    string
+	Enabled           bool
+	APIBase           string
+	Model             string
+	APIKey            string
+	HasAPIKey         bool
+	Prompt            string
+	FallbackAPIBase   string
+	FallbackModel     string
+	FallbackAPIKey    string
+	FallbackHasAPIKey bool
 }
 
 func (c aiSnapshotConfig) configured() bool {
@@ -104,6 +108,20 @@ func parseAISnapshotConfig(prefs map[string]any, encKey string) aiSnapshotConfig
 			}
 		}
 	}
+	if v := strings.TrimRight(strings.TrimSpace(readPrefString(prefs, "ai_snapshot_fallback_api_base")), "/"); v != "" {
+		cfg.FallbackAPIBase = v
+	}
+	if v := strings.TrimSpace(readPrefString(prefs, "ai_snapshot_fallback_model")); v != "" {
+		cfg.FallbackModel = v
+	}
+	if enc := strings.TrimSpace(readPrefString(prefs, "ai_snapshot_fallback_api_key_enc")); enc != "" {
+		cfg.FallbackHasAPIKey = true
+		if encKey != "" {
+			if plain, err := notify.DecryptSecret(encKey, enc); err == nil && strings.TrimSpace(plain) != "" {
+				cfg.FallbackAPIKey = strings.TrimSpace(plain)
+			}
+		}
+	}
 	return cfg
 }
 
@@ -132,7 +150,25 @@ func buildChatCompletionsURL(apiBase string) string {
 func shouldDisableThinking(apiBase, model string) bool {
 	lb := strings.ToLower(apiBase)
 	lm := strings.ToLower(model)
-	return strings.Contains(lb, "nvidia.com") || strings.Contains(lm, "nemotron")
+	// Non-thinking vision models (Gemma, LLaVA, Llama-Vision, Pixtral) may reject
+	// chat_template_kwargs on some OpenAI-compatible gateways.
+	for _, nonThinking := range []string{"gemma", "llava", "pixtral", "llama-3.2"} {
+		if strings.Contains(lm, nonThinking) {
+			return false
+		}
+	}
+	for _, thinking := range []string{"nemotron", "qwen", "glm", "deepseek", "kimi", "minimax"} {
+		if strings.Contains(lm, thinking) {
+			return true
+		}
+	}
+	return strings.Contains(lb, "nvidia.com")
+}
+
+func isGeminiOpenAICompat(apiBase, model string) bool {
+	lb := strings.ToLower(apiBase)
+	lm := strings.ToLower(model)
+	return strings.Contains(lb, "generativelanguage.googleapis.com") || strings.HasPrefix(lm, "gemini-")
 }
 
 // TestAISnapshotConfig handles POST /api/v1/settings/ai-snapshot/test to verify
@@ -200,9 +236,11 @@ func (s *Server) TestAISnapshotConfig(w http.ResponseWriter, r *http.Request) {
 			},
 		},
 		"temperature": 0,
-		"max_tokens":  32,
+		"max_tokens":  96,
 	}
-	if shouldDisableThinking(apiBase, model) {
+	if isGeminiOpenAICompat(apiBase, model) {
+		payload["reasoning_effort"] = "none"
+	} else if shouldDisableThinking(apiBase, model) {
 		payload["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
 	}
 	bodyBytes, err := json.Marshal(payload)

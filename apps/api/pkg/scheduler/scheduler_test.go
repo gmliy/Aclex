@@ -60,3 +60,21 @@ func TestDecideQueuedAction(t *testing.T) {
 		})
 	}
 }
+
+func TestRoomWithinScheduleWindow(t *testing.T) {
+	// No schedule configured -> always allowed.
+	if !roomWithinScheduleWindow(nil, "UTC", time.Date(2026, 12, 27, 3, 0, 0, 0, time.UTC)) {
+		t.Fatal("nil rules should always allow")
+	}
+	// Overnight 20:00 -> 02:00
+	overnight := []byte(`{"schedule_start":"20:00","schedule_end":"02:00"}`)
+	if !roomWithinScheduleWindow(overnight, "UTC", time.Date(2026, 12, 27, 22, 30, 0, 0, time.UTC)) {
+		t.Fatal("22:30 should be inside 20:00-02:00")
+	}
+	if !roomWithinScheduleWindow(overnight, "UTC", time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)) {
+		t.Fatal("01:00 should be inside 20:00-02:00")
+	}
+	if roomWithinScheduleWindow(overnight, "UTC", time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)) {
+		t.Fatal("12:00 should be outside 20:00-02:00")
+	}
+}

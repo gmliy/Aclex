@@ -124,6 +124,7 @@ const PLATFORM_LABELS: Record<string, string> = {
   pixiv: "Pixiv",
   pinterest: "Pinterest",
   yy: "YY直播",
+  huya: "虎牙",
   douyu: "斗鱼",
   netease_cc: "网易CC",
   longzhu: "龙珠",

@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/gmliy/aclex/apps/api/internal/middleware"
+	"github.com/gmliy/aclex/apps/api/pkg/notify"
 	"github.com/gmliy/aclex/apps/api/pkg/openlist"
 	"github.com/gmliy/aclex/apps/api/pkg/queue"
 	"github.com/gmliy/aclex/apps/api/pkg/response"
@@ -230,11 +231,12 @@ func (s *Server) extractObjectStorageFromPrefs(prefs map[string]any, backend, pr
 }
 
 type userStorageState struct {
-	Backend     string
-	DeleteLocal bool
-	OpenList    openListConfig
-	R2          objectStorageConfig
-	S3          objectStorageConfig
+	Backend      string
+	DeleteLocal  bool
+	PathTemplate string
+	OpenList     openListConfig
+	R2           objectStorageConfig
+	S3           objectStorageConfig
 }
 
 func (s *Server) loadUserStorageState(ctx context.Context, uid string) (userStorageState, error) {
@@ -263,6 +265,7 @@ func (s *Server) loadUserStorageState(ctx context.Context, uid string) (userStor
 		_ = json.Unmarshal(prefsRaw, &prefs)
 	}
 	state.DeleteLocal = readPrefBool(prefs, "storage_delete_local")
+	state.PathTemplate = normalizeStoragePathTemplate(readPrefString(prefs, "storage_path_template"))
 
 	if v := readPrefString(prefs, "openlist_url"); v != "" {
 		state.OpenList.URL = strings.TrimRight(v, "/")
@@ -817,6 +820,105 @@ func (s *Server) runObjectStorageUpload(
 	s.notifyMediaUploadCompleted(uid, mediaID, provider, objectKey, deleteLocal)
 }
 
+func sanitizeArchiveSegment(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_", "\r", "", "\n", "")
+	s = strings.TrimSpace(replacer.Replace(s))
+	s = strings.Trim(s, ". ")
+	if s == "" || s == "." || s == ".." {
+		return ""
+	}
+	return truncateRunes(s, 64)
+}
+
+func (s *Server) resolveAutoUploadDestination(ctx context.Context, uid, mediaID, backend, baseDirOrPrefix, pathTemplate string) string {
+	var platCode, author, recStreamer, roomTargetDir *string
+	_ = s.DB.Pool.QueryRow(ctx, `
+		SELECT mf.platform_code,
+		       NULLIF(mf.metadata->>'author', ''),
+		       lr.streamer_name,
+		       NULLIF(lr.record_rules->>'target_dir', '')
+		FROM media_files mf
+		LEFT JOIN recording_sessions rs ON mf.source_type IN ('recording', 'recording_snapshot') AND rs.id = mf.source_task_id
+		LEFT JOIN live_rooms lr ON lr.id = rs.live_room_id
+		WHERE mf.id = $1::uuid AND mf.user_id = $2::uuid
+	`, mediaID, uid).Scan(&platCode, &author, &recStreamer, &roomTargetDir)
+
+	// Per-room target_dir override wins over global template when present and valid.
+	if roomTargetDir != nil && strings.TrimSpace(*roomTargetDir) != "" {
+		td := strings.TrimSpace(*roomTargetDir)
+		if backend == "openlist" {
+			if cleaned, err := validateOpenListDir(td); err == nil {
+				return cleaned
+			}
+		} else {
+			if cleaned, err := validateObjectPrefix(strings.TrimPrefix(td, "/")); err == nil {
+				return cleaned
+			}
+		}
+	}
+
+	if pathTemplate == "" {
+		return ""
+	}
+	platLabel := ""
+	if platCode != nil && strings.TrimSpace(*platCode) != "" {
+		platLabel = sanitizeArchiveSegment(notify.PlatformDisplayName(*platCode))
+	}
+	streamerLabel := ""
+	if recStreamer != nil && strings.TrimSpace(*recStreamer) != "" {
+		streamerLabel = sanitizeArchiveSegment(*recStreamer)
+	} else if author != nil && strings.TrimSpace(*author) != "" {
+		streamerLabel = sanitizeArchiveSegment(*author)
+	}
+
+	var segs []string
+	switch pathTemplate {
+	case "{platform}/{streamer}":
+		if platLabel != "" {
+			segs = append(segs, platLabel)
+		}
+		if streamerLabel != "" {
+			segs = append(segs, streamerLabel)
+		}
+	case "{platform}":
+		if platLabel != "" {
+			segs = append(segs, platLabel)
+		}
+	case "{streamer}":
+		if streamerLabel != "" {
+			segs = append(segs, streamerLabel)
+		}
+	}
+	if len(segs) == 0 {
+		return ""
+	}
+	sub := strings.Join(segs, "/")
+	if backend == "openlist" {
+		base := strings.TrimSpace(baseDirOrPrefix)
+		if base == "" {
+			base = "/"
+		}
+		joined := path.Join(base, sub)
+		if cleaned, err := validateOpenListDir(joined); err == nil {
+			return cleaned
+		}
+		return ""
+	}
+	base := strings.Trim(strings.TrimSpace(baseDirOrPrefix), "/")
+	joined := sub
+	if base != "" {
+		joined = base + "/" + sub
+	}
+	if cleaned, err := validateObjectPrefix(joined); err == nil {
+		return cleaned
+	}
+	return ""
+}
+
 // maybeAutoUploadMedia runs after a recording or download media file is registered.
 // Depending on user_settings.storage_backend ("r2", "s3", "openlist") and
 // preferences.storage_delete_local, it automatically uploads the file in the background.
@@ -832,7 +934,8 @@ func (s *Server) maybeAutoUploadMedia(uid, mediaID string) {
 		if !state.OpenList.configured() {
 			return
 		}
-		if status, msg := s.startOpenListUpload(ctx, uid, mediaID, "", state.DeleteLocal); status != 0 {
+		targetDir := s.resolveAutoUploadDestination(ctx, uid, mediaID, "openlist", state.OpenList.DefaultDir, state.PathTemplate)
+		if status, msg := s.startOpenListUpload(ctx, uid, mediaID, targetDir, state.DeleteLocal); status != 0 {
 			if s.Logger != nil {
 				s.Logger.Warn("openlist auto-upload not started", "media_id", mediaID, "status", status, "message", msg)
 			}
@@ -841,7 +944,8 @@ func (s *Server) maybeAutoUploadMedia(uid, mediaID string) {
 		if !state.R2.configured() {
 			return
 		}
-		if status, msg := s.startObjectStorageUpload(ctx, uid, mediaID, "r2", "", state.DeleteLocal); status != 0 {
+		prefix := s.resolveAutoUploadDestination(ctx, uid, mediaID, "r2", state.R2.Prefix, state.PathTemplate)
+		if status, msg := s.startObjectStorageUpload(ctx, uid, mediaID, "r2", prefix, state.DeleteLocal); status != 0 {
 			if s.Logger != nil {
 				s.Logger.Warn("r2 auto-upload not started", "media_id", mediaID, "status", status, "message", msg)
 			}
@@ -850,7 +954,8 @@ func (s *Server) maybeAutoUploadMedia(uid, mediaID string) {
 		if !state.S3.configured() {
 			return
 		}
-		if status, msg := s.startObjectStorageUpload(ctx, uid, mediaID, "s3", "", state.DeleteLocal); status != 0 {
+		prefix := s.resolveAutoUploadDestination(ctx, uid, mediaID, "s3", state.S3.Prefix, state.PathTemplate)
+		if status, msg := s.startObjectStorageUpload(ctx, uid, mediaID, "s3", prefix, state.DeleteLocal); status != 0 {
 			if s.Logger != nil {
 				s.Logger.Warn("s3 auto-upload not started", "media_id", mediaID, "status", status, "message", msg)
 			}

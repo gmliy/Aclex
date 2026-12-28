@@ -18,6 +18,7 @@ if [ ! -f .env ]; then
   PG_P="$(RAND_HEX | cut -c1-24)"
   RD_P="$(RAND_HEX | cut -c1-24)"
   INT_T="$(RAND_HEX | cut -c1-32)"
+  WH_S="$(RAND_HEX)"
   ADM_P="$(RAND_HEX | cut -c1-20)"
   GRF_P="$(RAND_HEX | cut -c1-20)"
 
@@ -29,6 +30,7 @@ if [ ! -f .env ]; then
       -e "s|change_me_postgres_password|${PG_P}|g" \
       -e "s|change_me_redis_password|${RD_P}|g" \
       -e "s|change_me_internal_service_token_32chars|${INT_T}|g" \
+      -e "s|^WEBHOOK_SIGNING_SECRET=$|WEBHOOK_SIGNING_SECRET=${WH_S}|g" \
       -e "s|change_me_strong_admin_password|${ADM_P}|g" \
       -e "s|change_me_grafana_password|${GRF_P}|g" \
       .env > .env.tmp
@@ -37,6 +39,7 @@ if [ ! -f .env ]; then
 fi
 
 mkdir -p storage/{tmp,videos,images,audio,recordings,covers,subtitles} backups
+chmod 644 migrations/*.sql deploy/redis/redis.conf.template 2>/dev/null || true
 echo "[Aclex] Ensuring storage directory permissions for container UID 10001..."
 if [ "$(id -u)" -eq 0 ]; then
   chown -R 10001:10001 storage

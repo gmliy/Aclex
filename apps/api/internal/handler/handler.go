@@ -599,10 +599,16 @@ func (s *Server) dispatchUserWebhook(userID, eventType, taskType, taskID, status
 		defer cancel()
 
 		var webhookURL *string
-		if err := s.DB.Pool.QueryRow(ctx, `SELECT webhook_url FROM user_settings WHERE user_id = $1::uuid`, userID).Scan(&webhookURL); err != nil {
+		var webhookFmt string
+		if err := s.DB.Pool.QueryRow(ctx, `SELECT webhook_url, COALESCE(preferences->>'webhook_format', 'generic') FROM user_settings WHERE user_id = $1::uuid`, userID).Scan(&webhookURL, &webhookFmt); err != nil {
 			return
 		}
 		if webhookURL == nil || strings.TrimSpace(*webhookURL) == "" {
+			return
+		}
+		// Non-generic chat webhooks (discord/feishu/wecom/dingtalk/ntfy) receive
+		// human-readable formatted alerts via notify.Dispatcher instead of raw JSON.
+		if f := strings.ToLower(strings.TrimSpace(webhookFmt)); f != "" && f != "generic" {
 			return
 		}
 		target := strings.TrimSpace(*webhookURL)

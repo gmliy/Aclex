@@ -67,6 +67,7 @@ const LIVE_PLATFORM_DOMAINS: Array<[string, string[]]> = [
   ["youtube", ["youtube.com", "youtu.be"]],
   ["yy", ["yy.com"]],
   ["douyu", ["douyu.com"]],
+  ["huya", ["huya.com"]],
   ["netease_cc", ["cc.163.com"]],
   ["longzhu", ["longzhu.com"]],
   ["soop", ["sooplive.co.kr", "sooplive.com", "afreecatv.com"]],

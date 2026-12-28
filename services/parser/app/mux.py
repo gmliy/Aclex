@@ -49,6 +49,8 @@ def _build_headers_dict(platform_code: str, extra_headers: Optional[Dict[str, st
         merged["Referer"] = "https://x.com/"
     elif p == "instagram":
         merged["Referer"] = "https://www.instagram.com/"
+    elif p == "huya":
+        merged["Referer"] = "https://www.huya.com/"
 
     if isinstance(extra_headers, dict):
         for k, v in extra_headers.items():
@@ -254,15 +256,17 @@ def start_mux_process(
     audio_urls: List[str],
     platform_code: str = "",
     headers: Optional[Dict[str, str]] = None,
+    audio_only: bool = False,
+    audio_format: str = "m4a",
 ) -> MuxSession:
     """Launch an SSRF-validated ffmpeg process that remuxes DASH (video+audio)
-    or HLS (.m3u8) into a fragmented MP4 stream on stdout.
+    or HLS (.m3u8) into a fragmented MP4 stream, or extracts audio (m4a/mp3) on stdout.
     """
-    if not video_urls:
+    if not video_urls and not (audio_only and audio_urls):
         raise ValueError("video_urls is required")
 
-    video_url = _first_valid_url(video_urls)
-    if not video_url:
+    video_url = _first_valid_url(video_urls) if video_urls else None
+    if video_urls and not video_url:
         raise SSRFError("all video URLs blocked by SSRF policy")
 
     audio_url: Optional[str] = None
@@ -271,50 +275,91 @@ def start_mux_process(
         if not audio_url:
             raise SSRFError("all audio URLs blocked by SSRF policy")
 
+    if not video_url and not audio_url:
+        raise SSRFError("no valid media URLs available")
+
+    norm_audio_fmt = (audio_format or "m4a").strip().lower()
+    if norm_audio_fmt not in ("m4a", "mp3"):
+        norm_audio_fmt = "m4a"
+
     hdr_dict = _build_headers_dict(platform_code, headers)
     p_norm = (platform_code or "").strip().lower()
 
-    # Bilibili Akamai CDN requires bounded chunked Range requests; feed ffmpeg via local FIFOs.
-    if p_norm == "bilibili" and audio_url and not _is_hls_url(video_url):
-        tmp_dir = tempfile.mkdtemp(prefix="aclex_mux_")
-        vf = os.path.join(tmp_dir, "v.mp4")
-        af = os.path.join(tmp_dir, "a.m4a")
-        os.mkfifo(vf)
-        os.mkfifo(af)
-        stop_ev = threading.Event()
-        threading.Thread(
-            target=_pump_chunked_range_to_fifo,
-            args=(video_url, vf, hdr_dict, stop_ev),
-            daemon=True,
-        ).start()
-        threading.Thread(
-            target=_pump_chunked_range_to_fifo,
-            args=(audio_url, af, hdr_dict, stop_ev),
-            daemon=True,
-        ).start()
-        args = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-i",
-            vf,
-            "-i",
-            af,
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c",
-            "copy",
+    def _audio_output_args() -> List[str]:
+        if norm_audio_fmt == "mp3":
+            return ["-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", "pipe:1"]
+        return [
+            "-vn",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
             "-movflags",
             "frag_keyframe+empty_moov+default_base_moof",
             "-f",
             "mp4",
             "pipe:1",
         ]
+
+    # Bilibili Akamai CDN requires bounded chunked Range requests; feed ffmpeg via local FIFOs.
+    if p_norm == "bilibili" and audio_url and (audio_only or (video_url and not _is_hls_url(video_url))):
+        tmp_dir = tempfile.mkdtemp(prefix="aclex_mux_")
+        af = os.path.join(tmp_dir, "a.m4a")
+        os.mkfifo(af)
+        stop_ev = threading.Event()
+        fifo_paths = [af]
+        threading.Thread(
+            target=_pump_chunked_range_to_fifo,
+            args=(audio_url, af, hdr_dict, stop_ev),
+            daemon=True,
+        ).start()
+        if audio_only:
+            args = [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                af,
+                "-map",
+                "0:a:0",
+                *_audio_output_args(),
+            ]
+        else:
+            assert video_url is not None
+            vf = os.path.join(tmp_dir, "v.mp4")
+            os.mkfifo(vf)
+            fifo_paths.insert(0, vf)
+            threading.Thread(
+                target=_pump_chunked_range_to_fifo,
+                args=(video_url, vf, hdr_dict, stop_ev),
+                daemon=True,
+            ).start()
+            args = [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                vf,
+                "-i",
+                af,
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c",
+                "copy",
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ]
         stderr_file = tempfile.TemporaryFile()
         try:
             proc = subprocess.Popen(
@@ -326,7 +371,7 @@ def start_mux_process(
             )
         except Exception:
             stop_ev.set()
-            for fp in (vf, af):
+            for fp in fifo_paths:
                 try:
                     rfd = os.open(fp, os.O_RDONLY | os.O_NONBLOCK)
                     os.close(rfd)
@@ -335,16 +380,18 @@ def start_mux_process(
             stderr_file.close()
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
-        return MuxSession(proc, stop_ev=stop_ev, tmp_dir=tmp_dir, fifo_paths=[vf, af], stderr_file=stderr_file)
+        return MuxSession(proc, stop_ev=stop_ev, tmp_dir=tmp_dir, fifo_paths=fifo_paths, stderr_file=stderr_file)
 
-    if not video_url.startswith(("http://", "https://")):
-        raise SSRFError("invalid video URL scheme")
-    if audio_url and not audio_url.startswith(("http://", "https://")):
+    primary_src = audio_url if (audio_only and audio_url) else video_url
+    assert primary_src is not None
+    if not primary_src.startswith(("http://", "https://")):
+        raise SSRFError("invalid media URL scheme")
+    if not audio_only and audio_url and not audio_url.startswith(("http://", "https://")):
         raise SSRFError("invalid audio URL scheme")
 
     hdr_str = _format_ffmpeg_headers(hdr_dict)
     proto_wl = "http,https,tcp,tls,crypto"
-    is_hls = _is_hls_url(video_url)
+    is_hls = _is_hls_url(primary_src)
 
     args = [
         "ffmpeg",
@@ -362,39 +409,43 @@ def start_mux_process(
         args.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"])
     if hdr_str:
         args.extend(["-headers", hdr_str])
-    args.extend(["-i", video_url])
+    args.extend(["-i", primary_src])
 
-    if audio_url:
-        args.extend([
-            "-rw_timeout",
-            "15000000",
-            "-protocol_whitelist",
-            proto_wl,
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "5",
-        ])
-        if hdr_str:
-            args.extend(["-headers", hdr_str])
-        args.extend(["-i", audio_url])
-        args.extend(["-map", "0:v:0", "-map", "1:a:0"])
+    if audio_only:
+        args.extend(["-map", "0:a:0?"])
+        args.extend(_audio_output_args())
     else:
-        args.extend(["-map", "0:v:0?", "-map", "0:a:0?"])
+        if audio_url:
+            args.extend([
+                "-rw_timeout",
+                "15000000",
+                "-protocol_whitelist",
+                proto_wl,
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "5",
+            ])
+            if hdr_str:
+                args.extend(["-headers", hdr_str])
+            args.extend(["-i", audio_url])
+            args.extend(["-map", "0:v:0", "-map", "1:a:0"])
+        else:
+            args.extend(["-map", "0:v:0?", "-map", "0:a:0?"])
 
-    args.extend(["-c", "copy"])
-    if is_hls:
-        # HLS MPEG-TS carries ADTS AAC; MP4 requires ASC bitstream conversion.
-        args.extend(["-bsf:a", "aac_adtstoasc"])
-    args.extend([
-        "-movflags",
-        "frag_keyframe+empty_moov+default_base_moof",
-        "-f",
-        "mp4",
-        "pipe:1",
-    ])
+        args.extend(["-c", "copy"])
+        if is_hls:
+            # HLS MPEG-TS carries ADTS AAC; MP4 requires ASC bitstream conversion.
+            args.extend(["-bsf:a", "aac_adtstoasc"])
+        args.extend([
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ])
 
     stderr_file = tempfile.TemporaryFile()
     try:

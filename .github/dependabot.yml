@@ -19,10 +19,22 @@ updates:
       minor-and-patch:
         update-types: ["minor", "patch"]
     ignore:
-      # 大版本需专门迁移实测，不自动提
+      # 大版本需专门迁移实测，不自动提（保持 React 18 / Tailwind 3 / TS 5 稳定栈）
       - dependency-name: "tailwindcss"
         update-types: ["version-update:semver-major"]
+      - dependency-name: "tailwind-merge"
+        update-types: ["version-update:semver-major"]
       - dependency-name: "next"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "react"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "react-dom"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/react"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/react-dom"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "typescript"
         update-types: ["version-update:semver-major"]
   # Python 服务（yt-dlp / gallery-dl 更新频繁，单独每周检查）
   - package-ecosystem: pip
@@ -57,39 +69,20 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "uvicorn"
         update-types: ["version-update:semver-major"]
-  - package-ecosystem: pip
-    directory: /services/downloader
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 3
-    groups:
-      minor-and-patch:
-        update-types: ["minor", "patch"]
-    ignore:
-      # 大版本需统一升级实测，不自动提
-      - dependency-name: "redis"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "fastapi"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "uvicorn"
-        update-types: ["version-update:semver-major"]
-  # Docker 基础镜像
+  # Docker 基础镜像（统一根 Dockerfile）
   - package-ecosystem: docker
-    directories:
-      - /apps/api
-      - /apps/web
-      - /apps/recorder
-      - /apps/scheduler
-      - /services/parser
-      - /services/media-worker
-      - /services/downloader
+    directory: /
     schedule:
       interval: monthly
     open-pull-requests-limit: 3
     ignore:
-      # Python 大版本需全服务统一升级实测，不自动提
+      # 仅允许当前稳定运行时系列内的安全补丁升级，跨大/次版本需统一实测后手动升级
       - dependency-name: "python"
-        update-types: ["version-update:semver-major"]
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "golang"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

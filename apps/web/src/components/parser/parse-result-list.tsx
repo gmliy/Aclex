@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { Check, CloudUpload, Copy, Download, Eye, Film, Image as ImageIcon, Play, RefreshCw, RotateCcw, Sparkles, X } from "lucide-react";
+import { Check, CloudUpload, Copy, Download, Eye, Film, Image as ImageIcon, Music, Play, RefreshCw, RotateCcw, Sparkles, X } from "lucide-react";
 import {
   buildParseMediaUrlWithToken,
   buildSignedParseMediaUrl,
@@ -431,7 +431,7 @@ export function ParseTaskList({
 
   const directDownload = async (
     task: ParseTaskItem,
-    opts?: { index?: number; all?: boolean; part?: ParseMediaPart; liveMode?: "motion" | "livp" }
+    opts?: { index?: number; all?: boolean; part?: ParseMediaPart; audioFormat?: "m4a" | "mp3"; liveMode?: "motion" | "livp" }
   ) => {
     if (busyId) return;
     const rawItems = task.result_summary?.items || [];
@@ -449,6 +449,7 @@ export function ParseTaskList({
         index: idx,
         all: downloadAll,
         part,
+        audioFormat: opts?.audioFormat,
         liveMode,
         download: true,
       });
@@ -972,7 +973,7 @@ export function ParseTaskList({
                     preload="metadata"
                     className="w-full max-h-[65vh] rounded-lg bg-black"
                   />
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <Button
                       variant="outline"
                       size="sm"
@@ -984,16 +985,27 @@ export function ParseTaskList({
                       }}
                     >
                       <CloudUpload className="h-3.5 w-3.5" aria-hidden="true" />
-                      {t("保存到服务器 / 网盘 / R2 / S3", "Save to Server / Cloud")}
+                      {t("存至服务器/网盘", "Save to Cloud")}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="w-full"
+                      disabled={busyId !== null}
+                      onClick={() => directDownload(preview.task, { index: 0, part: "audio", audioFormat: "m4a" })}
+                    >
+                      <Music className="h-3.5 w-3.5" aria-hidden="true" />
+                      {t("提取音频 (.m4a)", "Extract Audio")}
                     </Button>
                     <Button
                       variant="primary"
                       size="sm"
                       className="w-full"
+                      disabled={busyId !== null}
                       onClick={() => directDownload(preview.task, { index: 0 })}
                     >
                       <Download className="h-3.5 w-3.5" />
-                      {t("下载到本地设备", "Download to Device")}
+                      {t("下载视频", "Download Video")}
                     </Button>
                   </div>
                 </div>

@@ -85,7 +85,6 @@ type Manager struct {
 	Queue          *queue.Client
 	Logger         *slog.Logger
 	HTTPClient     *http.Client
-	Notifier       *notify.Dispatcher
 	WorkerID       string
 	activeCount    atomic.Int32
 	runningCount   atomic.Int32
@@ -105,7 +104,6 @@ func NewManager(cfg *config.Config, db *database.DB, q *queue.Client, logger *sl
 		Queue:      q,
 		Logger:     logger,
 		HTTPClient: &http.Client{Timeout: 95 * time.Second},
-		Notifier:   notify.NewDispatcher(cfg, db, q, logger),
 		WorkerID:   "recorder-" + host,
 	}
 	if concurrency >= 0 && concurrency <= 1024 {
@@ -629,7 +627,7 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 
 		_, _ = m.DB.Pool.Exec(ctx, `UPDATE recording_sessions SET ffmpeg_pid = $2 WHERE id = $1::uuid`, job.SessionID, cmd.Process.Pid)
 
-		if !notifiedStart && m.Notifier != nil {
+		if !notifiedStart {
 			notifiedStart = true
 			sName := strings.TrimSpace(streamInfo.StreamerName)
 			sTitle := strings.TrimSpace(streamInfo.Title)
@@ -649,11 +647,14 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 					triggerMode = strings.TrimSpace(*dbMode)
 				}
 			}
-			m.Notifier.NotifyRecordingStarted(job.UserID, notify.RecordingStartedEvent{
-				StreamerName: sName,
-				PlatformCode: job.PlatformCode,
-				StreamTitle:  sTitle,
-				TriggerMode:  triggerMode,
+			m.postRecorderNotification(map[string]any{
+				"event_type":    "recording_started",
+				"user_id":       job.UserID,
+				"session_id":    job.SessionID,
+				"streamer_name": sName,
+				"platform_code": job.PlatformCode,
+				"stream_title":  sTitle,
+				"trigger_mode":  triggerMode,
 			})
 		}
 
@@ -889,9 +890,7 @@ func (m *Manager) handleRecording(ctx context.Context, job RecordingJob) {
 			`, job.SessionID); dbErr != nil {
 				m.Logger.Error("failed to mark recording session failed after enqueue error", "session_id", job.SessionID, "error", dbErr)
 			}
-			if m.Notifier != nil {
-				m.notifyRecordingFailed(finalizeCtx, job.SessionID, job.UserID, "转码/合并", "无法将录播片段加入后处理队列："+err.Error())
-			}
+			m.notifyRecordingFailed(finalizeCtx, job.SessionID, job.UserID, "转码/合并", "无法将录播片段加入后处理队列："+err.Error())
 		}
 	} else {
 		if _, err := m.DB.Pool.Exec(finalizeCtx, `
@@ -937,13 +936,41 @@ func (m *Manager) failSession(ctx context.Context, sessionID, userID, reason str
 		Status:    "failed",
 		Message:   reason,
 	})
-	if m.Notifier != nil {
-		m.notifyRecordingFailed(ctx, sessionID, userID, "直播录制", reason)
+	m.notifyRecordingFailed(ctx, sessionID, userID, "直播录制", reason)
+}
+
+func (m *Manager) postRecorderNotification(payload map[string]any) {
+	if m == nil || m.Cfg == nil || strings.TrimSpace(m.Cfg.APIInternalURL) == "" {
+		return
 	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	go func() {
+		nCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		endpoint := strings.TrimRight(m.Cfg.APIInternalURL, "/") + "/api/v1/internal/notifications/recorder"
+		req, err := http.NewRequestWithContext(nCtx, http.MethodPost, endpoint, bytes.NewReader(raw))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Token", m.Cfg.InternalServiceToken)
+		resp, err := m.HTTPClient.Do(req)
+		if err != nil {
+			if m.Logger != nil {
+				m.Logger.Warn("failed to forward recorder notification to api", "error", err.Error())
+			}
+			return
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 }
 
 func (m *Manager) notifyRecordingFailed(ctx context.Context, sessionID, userID, stage, reason string) {
-	if m.Notifier == nil || m.DB == nil {
+	if m.DB == nil {
 		return
 	}
 	var streamerName, streamTitle, platCode *string
@@ -963,18 +990,22 @@ func (m *Manager) notifyRecordingFailed(ctx context.Context, sessionID, userID, 
 	if platCode != nil {
 		platform = *platCode
 	}
-	m.Notifier.NotifyTaskFailed(userID, notify.TaskFailedEvent{
-		StreamerName: name,
-		PlatformCode: platform,
-		Stage:        stage,
-		Reason:       reason,
-		DedupeKey:    "rec:" + sessionID,
+	m.postRecorderNotification(map[string]any{
+		"event_type":    "task_failed",
+		"user_id":       userID,
+		"session_id":    sessionID,
+		"streamer_name": name,
+		"platform_code": platform,
+		"stage":         stage,
+		"reason":        reason,
 	})
 	if platform != "" && notify.IsCookieErrorText(reason) {
-		m.Notifier.NotifyCookieExpired(userID, notify.CookieExpiredEvent{
-			PlatformCode: platform,
-			Reason:       reason,
-			Source:       "直播录制",
+		m.postRecorderNotification(map[string]any{
+			"event_type":    "cookie_expired",
+			"user_id":       userID,
+			"platform_code": platform,
+			"reason":        reason,
+			"source":        "直播录制",
 		})
 	}
 }

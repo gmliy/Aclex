@@ -310,6 +310,8 @@ func platformFilenamePrefix(platformCode string) string {
 		return "YY"
 	case "douyu":
 		return "斗鱼"
+	case "huya":
+		return "虎牙"
 	case "netease_cc":
 		return "网易CC"
 	case "longzhu":

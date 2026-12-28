@@ -111,8 +111,12 @@ func sanitizePreferencesForResponse(raw json.RawMessage) json.RawMessage {
 	delete(prefs, "openlist_password_enc")
 	delete(prefs, "telegram_bot_token")
 	delete(prefs, "telegram_bot_token_enc")
+	delete(prefs, "bark_device_key")
+	delete(prefs, "bark_device_key_enc")
 	delete(prefs, "ai_snapshot_api_key")
 	delete(prefs, "ai_snapshot_api_key_enc")
+	delete(prefs, "ai_snapshot_fallback_api_key")
+	delete(prefs, "ai_snapshot_fallback_api_key_enc")
 	out, err := json.Marshal(prefs)
 	if err != nil {
 		return json.RawMessage(`{}`)
@@ -883,6 +887,13 @@ func (s *Server) runOpenListUpload(client *openlist.Client, password, uid, media
 		if err != nil {
 			fail(err)
 			return
+		}
+
+		// Ensure target directory (e.g. archive template {platform}/{streamer}) exists on OpenList.
+		if targetDir != "" && targetDir != "/" {
+			mkdirCtx, mkdirCancel := context.WithTimeout(ctx, 15*time.Second)
+			_ = client.Mkdir(mkdirCtx, token, targetDir)
+			mkdirCancel()
 		}
 
 		// Probe whether this OpenList account can poll background upload tasks.

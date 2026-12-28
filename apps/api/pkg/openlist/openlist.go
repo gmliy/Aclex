@@ -226,6 +226,39 @@ func (c *Client) ListDirs(ctx context.Context, token, dirPath string) ([]Dir, er
 	return dirs, nil
 }
 
+// Mkdir ensures dirPath (and any missing parent segments) exists on OpenList.
+// "Already exists" responses from OpenList/upstream drivers are treated as nil.
+func (c *Client) Mkdir(ctx context.Context, token, dirPath string) error {
+	cleaned := path.Clean("/" + strings.TrimSpace(dirPath))
+	if cleaned == "/" || cleaned == "." || cleaned == "" {
+		return nil
+	}
+	parts := strings.Split(strings.Trim(cleaned, "/"), "/")
+	cur := ""
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		cur += "/" + seg
+		_, err := c.doJSON(ctx, "创建 OpenList 目录", http.MethodPost, "/api/fs/mkdir", token, map[string]string{
+			"path": cur,
+		})
+		if err != nil {
+			lower := strings.ToLower(err.Error())
+			if strings.Contains(lower, "exist") || strings.Contains(lower, "已存在") || strings.Contains(lower, "重复") || strings.Contains(lower, "duplicate") {
+				continue
+			}
+			// Best-effort for intermediate parent segments (may already exist on
+			// some storage drivers with non-standard error messages); return the
+			// error only if the final directory creation fails.
+			if cur == cleaned {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // PutFile streams r (exactly size bytes) to remotePath via PUT /api/fs/put.
 // The body is never buffered in memory. No total HTTP timeout is applied;
 // ctx bounds the upload.

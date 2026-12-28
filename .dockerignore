@@ -6,6 +6,7 @@ storage/
 backups/
 **/node_modules
 apps/web/.next
+apps/web/out
 **/__pycache__
 **/*.pyc
 bin/

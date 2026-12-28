@@ -28,13 +28,12 @@
 
 ## 核心功能
 
-- **媒体解析与一键存存储** — 支持抖音、快手、Bilibili、**微博、小红书、皮皮虾**、YouTube、TikTok、X、Twitch、Instagram、Pinterest、Pixiv 及通用站点；支持 B 站/YouTube 高清 DASH 实时混流、Twitch HLS 转 MP4 与图集流式 ZIP 打包；解析结果与媒体库自动展示**真实用户头像**与作者用户名（支持一键跳转平台主页，手机端优先唤起 App），保存/下载文件自动命名为 **`平台_用户名_年月日_时分`**，支持零落盘直下或一键直存服务器 / OpenList 网盘 / Cloudflare R2 / S3。
-- **全平台实况图** — 支持抖音、快手、微博、小红书实况图解析，输出 iOS 动态视频 / `.livp` / `.mov`（可合成原生 LIVE 角标）及安卓原生动态照片 `MVIMG_*.jpg`（Google Motion Photo XMP）。
-- **15 平台直播自动录制** — 支持抖音、Bilibili（支持填 UID）、快手、**YY 直播、斗鱼、网易 CC、龙珠、SOOP、PandaTV、映客、花椒、六间房、九秀**、Twitch、YouTube；自动分段录制、断流重连、离线复检、1 秒级停止响应、无损合并 MP4 与封面生成。
-- **多存储后端与自动同步** — 支持 **本地存储**、**Cloudflare R2**、**S3 兼容对象存储**（AWS S3 / OSS / COS / MinIO）与 **OpenList 网盘**（115 / 夸克 / Google Drive）；支持一键测试连接、自动上传、真实网盘转存进度追踪、**上传中取消、失败一键重试与取消**、清理本地释放磁盘及 R2/S3 预签名直链播放。
-- **Telegram Bot 通知中心（9 项独立开关）** — 支持 Bot Token AES-256-GCM 加密存储、群组话题 Thread ID 与自定义 API 反代；提供**任务失败告警**（录制/合并/上传分阶段）、**转存完成推送**、**Cookie 失效定时巡检告警**、**录制器/节点异常与磁盘空间不足告警**、**每日定时汇总**，以及可选的开始录制 / 仅录制完成 / 主播开播 / 解析保存开关，支持一键发送测试消息与立即推送今日汇总。
-- **小白零代码快捷指令** — `POST /api/v1/parser/auto` 一步返回带签名票据的直下链接；在后台「系统设置 → API 密钥管理」可直接选择快捷指令自动保存位置（本机 / OpenList / R2 / S3），无需修改手机端快捷指令即可自动云端备份。
-- **极简自适应后台与安全加固** — 纯白简约浅色 / 深色 / 自动跟随系统主题，PC 与手机端全面自适应，中英双语、SSE 无刷新实时更新与动态容器监控；内置双层 SSRF 防护、AES-256-GCM 凭据加密、非 root 容器与 Docker Socket Proxy 隔离。
+- **16 平台直播自动录制** — 支持抖音、Bilibili（支持填 UID）、快手、**虎牙、YY 直播、斗鱼、网易 CC、龙珠、SOOP、PandaTV、映客、花椒、六间房、九秀**、Twitch、YouTube；自动分段录制、断流重连、离线复检、1 秒级停止响应、无损合并 MP4、失败录播一键重新合并、单房间定时监控窗口与 AI 视觉挑图（支持备用视觉模型与媒体库按需重挑）。
+- **媒体解析、音频提取与一键存存储** — 支持抖音、快手、Bilibili、**微博、小红书、皮皮虾**、YouTube、TikTok、X、Twitch、Instagram、Pinterest、Pixiv 及通用站点；支持 B 站/YouTube 高清 DASH 实时混流、**一键提取 `.m4a`/`.mp3` 音频**、重复链接提醒与图集流式 ZIP 打包；解析结果与媒体库自动展示**真实用户头像**与作者用户名（支持一键跳转平台主页），保存/下载文件自动命名为 **`平台_用户名_年月日_时分`**，支持零落盘直下或一键直存服务器 / OpenList 网盘 / Cloudflare R2 / S3。
+- **多存储后端与自动归档** — 支持 **本地存储**、**Cloudflare R2**、**S3 兼容对象存储**（AWS S3 / OSS / COS / MinIO）与 **OpenList 网盘**（115 / 夸克 / Google Drive）；支持 **`{platform}/{streamer}` 自动归档子目录**（OpenList 自动递归建目录）、单房间独立归档目录、已同步本地文件 N 天自动清理、上传进度追踪、取消与一键重试。
+- **多渠道通知与 Telegram 双向交互机器人** — 支持 **Telegram**（带封面图推送 + 3 次重试 + 可选双向指令 `/status` `/live` `/daily` `/rec` `/stop` `/addroom` `/parse` 与发链接自动解析）、**Bark（iOS/macOS）**、**飞书 / 企业微信 / 钉钉 / Discord / ntfy** 格式化 Webhook 与勿扰时段。
+- **小白零代码快捷指令** — `POST /api/v1/parser/auto` 支持直链优先、`media_kind: "audio"` 音频提取与 `save_only: true` 静默云存；新增 `POST /api/v1/shortcuts/add-room` 分享直播间一键添加监控。
+- **5 容器 + 1 统一镜像极致精简** — Go `api` 直接托管 Next.js 静态控制台（移除独立 Node.js `web` 容器），`api` / `parser` / `recorder` 共享单一多架构 GHCR 镜像 `ghcr.io/gmliy/aclex`（`amd64` + `arm64`），默认仅需 5 个容器（`postgres`、`redis`、`api`、`parser`、`recorder`），内置双层 SSRF 防护、AES-256-GCM 凭据加密与非 root 容器隔离。
 
 ## 界面预览
 

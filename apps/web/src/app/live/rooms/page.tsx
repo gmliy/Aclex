@@ -40,6 +40,13 @@ import { useToast } from "@/components/ui/toast-provider";
 import { useViewMode, ViewModeToggle } from "@/components/ui/view-mode-toggle";
 import { AuthorLink } from "@/components/ui/author-link";
 
+interface RoomRecordRules {
+  skip_ai_snapshot?: boolean;
+  target_dir?: string;
+  schedule_start?: string;
+  schedule_end?: string;
+}
+
 interface LiveRoom {
   id: string;
   platform_code: string;
@@ -51,6 +58,7 @@ interface LiveRoom {
   monitor_enabled: boolean;
   auto_record: boolean;
   check_interval_seconds: number;
+  record_rules?: RoomRecordRules;
   live_status: string;
   last_checked_at?: string;
   last_error?: string;
@@ -101,6 +109,10 @@ export default function LiveRoomsPage() {
   const [deleting, setDeleting] = useState(false);
   const [editIntervalTarget, setEditIntervalTarget] = useState<LiveRoom | null>(null);
   const [editIntervalValue, setEditIntervalValue] = useState("");
+  const [editScheduleStart, setEditScheduleStart] = useState("");
+  const [editScheduleEnd, setEditScheduleEnd] = useState("");
+  const [editTargetDir, setEditTargetDir] = useState("");
+  const [editSkipAI, setEditSkipAI] = useState(false);
   const [editIntervalError, setEditIntervalError] = useState<string | null>(null);
   const [savingInterval, setSavingInterval] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -264,6 +276,10 @@ export default function LiveRoomsPage() {
   const openEditInterval = (room: LiveRoom) => {
     setEditIntervalTarget(room);
     setEditIntervalValue(String(room.check_interval_seconds || 60));
+    setEditScheduleStart(room.record_rules?.schedule_start || "");
+    setEditScheduleEnd(room.record_rules?.schedule_end || "");
+    setEditTargetDir(room.record_rules?.target_dir || "");
+    setEditSkipAI(Boolean(room.record_rules?.skip_ai_snapshot));
     setEditIntervalError(null);
   };
 
@@ -275,25 +291,49 @@ export default function LiveRoomsPage() {
       setEditIntervalError(t("请输入 15 到 86400 之间的秒数。", "Please enter a value between 15 and 86400 seconds."));
       return;
     }
+    const hhmmRe = /^([01]\d|2[0-3]):[0-5]\d$/;
+    const sStart = editScheduleStart.trim();
+    const sEnd = editScheduleEnd.trim();
+    if ((sStart && !sEnd) || (!sStart && sEnd)) {
+      setEditIntervalError(t("监控时间段的开始与结束时间需同时填写或同时留空。", "Both start and end times are required for a schedule window, or leave both empty."));
+      return;
+    }
+    if (sStart && (!hhmmRe.test(sStart) || !hhmmRe.test(sEnd))) {
+      setEditIntervalError(t("监控时间格式需为 HH:MM（如 20:00）。", "Schedule time must use HH:MM format (e.g. 20:00)."));
+      return;
+    }
+    const nextRules: RoomRecordRules = {
+      skip_ai_snapshot: editSkipAI,
+      target_dir: editTargetDir.trim(),
+      schedule_start: sStart,
+      schedule_end: sEnd,
+    };
     setSavingInterval(true);
     setEditIntervalError(null);
     try {
       await apiFetch(`/api/v1/live/rooms/${editIntervalTarget.id}`, {
         method: "PATCH",
-        body: JSON.stringify({ check_interval_seconds: parsed }),
+        body: JSON.stringify({
+          check_interval_seconds: parsed,
+          record_rules: nextRules,
+        }),
       });
       const targetId = editIntervalTarget.id;
       const targetName = editIntervalTarget.streamer_name || editIntervalTarget.room_id;
       setRooms((prev) =>
-        prev.map((item) => (item.id === targetId ? { ...item, check_interval_seconds: parsed } : item))
+        prev.map((item) =>
+          item.id === targetId
+            ? { ...item, check_interval_seconds: parsed, record_rules: nextRules }
+            : item
+        )
       );
       setEditIntervalTarget(null);
       toast.success(
-        t(`已将「${targetName}」检测间隔修改为每 ${parsed} 秒`, `Updated check interval for ${targetName} to ${parsed}s`)
+        t(`已保存「${targetName}」的监控与录制规则`, `Saved monitoring & recording rules for ${targetName}`)
       );
       void load(true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("修改检测间隔失败", "Failed to update check interval"));
+      toast.error(err instanceof Error ? err.message : t("保存房间配置失败", "Failed to save room settings"));
     } finally {
       setSavingInterval(false);
     }
@@ -684,6 +724,7 @@ export default function LiveRoomsPage() {
                 <option value="bilibili">Bilibili</option>
                 <option value="yy">{t("YY直播", "YY")}</option>
                 <option value="douyu">{t("斗鱼", "Douyu")}</option>
+                <option value="huya">{t("虎牙", "Huya")}</option>
                 <option value="netease_cc">{t("网易CC", "NetEase CC")}</option>
                 <option value="longzhu">{t("龙珠", "Longzhu")}</option>
                 <option value="soop">SOOP</option>
@@ -787,6 +828,7 @@ export default function LiveRoomsPage() {
             <option value="bilibili">Bilibili</option>
             <option value="yy">{t("YY直播", "YY")}</option>
             <option value="douyu">{t("斗鱼", "Douyu")}</option>
+            <option value="huya">{t("虎牙", "Huya")}</option>
             <option value="netease_cc">{t("网易CC", "NetEase CC")}</option>
             <option value="longzhu">{t("龙珠", "Longzhu")}</option>
             <option value="soop">SOOP</option>
@@ -1262,55 +1304,115 @@ export default function LiveRoomsPage() {
           >
             <div>
               <h2 id="edit-interval-dialog-title" className="text-base font-semibold text-fg-primary">
-                {t("修改检测间隔", "Edit Check Interval")}
+                {t("房间监控与录制规则", "Room Monitoring & Recording Rules")}
               </h2>
               <p className="mt-1 text-xs text-fg-muted truncate">
                 {editIntervalTarget.streamer_name || editIntervalTarget.room_id} · {platformLabel(editIntervalTarget.platform_code)}
               </p>
             </div>
 
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap gap-1.5">
-                {INTERVAL_PRESETS.map((sec) => {
-                  const selected = editIntervalValue.trim() === String(sec);
-                  return (
-                    <button
-                      key={sec}
-                      type="button"
-                      onClick={() => {
-                        setEditIntervalValue(String(sec));
-                        setEditIntervalError(null);
-                      }}
-                      className={cn(
-                        "rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors",
-                        selected
-                          ? "border-action-primary bg-action-primary text-action-primary-fg"
-                          : "border-border-default bg-bg-secondary text-fg-secondary hover:border-fg-muted/50 hover:text-fg-primary"
-                      )}
-                    >
-                      {t(`${sec} 秒`, `${sec}s`)}
-                    </button>
-                  );
-                })}
+            <div className="space-y-3">
+              <div className="space-y-2">
+                <div className="text-xs font-medium text-fg-secondary">{t("开播检测间隔", "Check Interval")}</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {INTERVAL_PRESETS.map((sec) => {
+                    const selected = editIntervalValue.trim() === String(sec);
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => {
+                          setEditIntervalValue(String(sec));
+                          setEditIntervalError(null);
+                        }}
+                        className={cn(
+                          "rounded-lg border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors",
+                          selected
+                            ? "border-action-primary bg-action-primary text-action-primary-fg"
+                            : "border-border-default bg-bg-secondary text-fg-secondary hover:border-fg-muted/50 hover:text-fg-primary"
+                        )}
+                      >
+                        {t(`${sec} 秒`, `${sec}s`)}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="relative">
+                  <Input
+                    aria-label={t("检测间隔（秒）", "Check interval in seconds")}
+                    type="text"
+                    inputMode="numeric"
+                    className="pr-10 tabular-nums"
+                    placeholder={t("输入秒数（15–86400）", "Enter seconds (15–86400)")}
+                    value={editIntervalValue}
+                    onChange={(e) => {
+                      setEditIntervalValue(e.target.value.replace(/[^0-9]/g, ""));
+                      setEditIntervalError(null);
+                    }}
+                    autoFocus
+                  />
+                  <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-fg-muted">
+                    {t("秒", "s")}
+                  </span>
+                </div>
               </div>
 
-              <div className="relative">
+              <div className="border-t border-border-subtle pt-3 space-y-2">
+                <div className="text-xs font-medium text-fg-secondary">
+                  {t("定时监控窗口（可选，留空为全天 24 小时）", "Schedule Window (optional, empty = 24/7)")}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <Input
+                    aria-label={t("开始时间", "Start time")}
+                    type="time"
+                    value={editScheduleStart}
+                    onChange={(e) => {
+                      setEditScheduleStart(e.target.value);
+                      setEditIntervalError(null);
+                    }}
+                  />
+                  <Input
+                    aria-label={t("结束时间", "End time")}
+                    type="time"
+                    value={editScheduleEnd}
+                    onChange={(e) => {
+                      setEditScheduleEnd(e.target.value);
+                      setEditIntervalError(null);
+                    }}
+                  />
+                </div>
+                <p className="text-[11px] text-fg-muted">
+                  {t("支持跨午夜时段（如 20:00 至 02:00），窗口外自动暂停轮询以降低风控。", "Supports overnight windows (e.g. 20:00–02:00); skips polling outside the window.")}
+                </p>
+              </div>
+
+              <div className="border-t border-border-subtle pt-3 space-y-1.5">
+                <div className="text-xs font-medium text-fg-secondary">
+                  {t("独立归档目录（可选，覆盖全局目录模板）", "Custom Archive Directory (optional)")}
+                </div>
                 <Input
-                  aria-label={t("检测间隔（秒）", "Check interval in seconds")}
-                  type="text"
-                  inputMode="numeric"
-                  className="pr-10 tabular-nums"
-                  placeholder={t("输入秒数（15–86400）", "Enter seconds (15–86400)")}
-                  value={editIntervalValue}
-                  onChange={(e) => {
-                    setEditIntervalValue(e.target.value.replace(/[^0-9]/g, ""));
-                    setEditIntervalError(null);
-                  }}
-                  autoFocus
+                  aria-label={t("独立归档目录", "Custom archive directory")}
+                  placeholder={t("例如 /Live/主播名（留空使用全局归档模板）", "e.g. /Live/Streamer (blank = global template)")}
+                  value={editTargetDir}
+                  onChange={(e) => setEditTargetDir(e.target.value)}
                 />
-                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-fg-muted">
-                  {t("秒", "s")}
-                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 border-t border-border-subtle pt-3">
+                <div>
+                  <div className="text-xs font-medium text-fg-primary">
+                    {t("该房间跳过 AI 挑图", "Skip AI Snapshot Curation")}
+                  </div>
+                  <div className="text-[11px] text-fg-muted">
+                    {t("录播后直接使用本地画质算法抽帧，不调用视觉模型。", "Use local frame scoring only for this room's recordings.")}
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={editSkipAI}
+                  onChange={setEditSkipAI}
+                  ariaLabel={t("该房间跳过 AI 挑图", "Skip AI snapshot curation for this room")}
+                />
               </div>
 
               {editIntervalError ? (
@@ -1318,8 +1420,8 @@ export default function LiveRoomsPage() {
               ) : (
                 <p className="text-xs text-fg-muted">
                   {t(
-                    "支持 15–86400 秒；快手直播间建议设置 120 秒以上以降低风控概率。",
-                    "Supports 15–86400s. For Kuaishou, 120s+ is recommended to reduce rate limits."
+                    "检测间隔支持 15–86400 秒；快手直播间建议 120 秒以上以降低风控概率。",
+                    "Interval supports 15–86400s. For Kuaishou, 120s+ is recommended to reduce rate limits."
                   )}
                 </p>
               )}

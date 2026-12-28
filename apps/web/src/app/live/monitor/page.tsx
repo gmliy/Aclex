@@ -461,6 +461,7 @@ export default function LiveMonitorPage() {
             <option value="bilibili">Bilibili</option>
             <option value="yy">{t("YY直播", "YY")}</option>
             <option value="douyu">{t("斗鱼", "Douyu")}</option>
+            <option value="huya">{t("虎牙", "Huya")}</option>
             <option value="netease_cc">{t("网易CC", "NetEase CC")}</option>
             <option value="longzhu">{t("龙珠", "Longzhu")}</option>
             <option value="soop">SOOP</option>

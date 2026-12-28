@@ -119,6 +119,20 @@ export default function MediaParserPage() {
     [urlsText]
   );
 
+  const duplicateNoticeCount = useMemo(() => {
+    if (!parsedLines.length || !tasks.length) return 0;
+    const completedUrls = new Set(
+      tasks.filter((tk) => tk.status === "completed").map((tk) => tk.source_url.trim())
+    );
+    let hits = 0;
+    for (const ln of parsedLines) {
+      const m = ln.match(/https?:\/\/[^\s<>"']+/i);
+      const u = (m ? m[0] : ln).replace(/[.,;!?，。；！？)]+$/, "");
+      if (completedUrls.has(u)) hits++;
+    }
+    return hits;
+  }, [parsedLines, tasks]);
+
   const submitUrls = async (urls: string[]) => {
     if (!urls.length || submitting) return;
     setSubmitting(true);
@@ -254,6 +268,15 @@ export default function MediaParserPage() {
                 }
               }}
             />
+
+            {duplicateNoticeCount > 0 && (
+              <div className="rounded-lg border border-status-warning-border bg-status-warning-bg/70 px-3 py-1.5 text-xs text-status-warning">
+                {t(
+                  `提示：检测到 ${duplicateNoticeCount} 条链接已在最近解析列表中，可直接下方预览/下载，或继续提交重新解析。`,
+                  `Note: ${duplicateNoticeCount} URL(s) already exist in your recent results below; you can reuse them or re-parse.`
+                )}
+              </div>
+            )}
 
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex flex-wrap items-center gap-1.5">

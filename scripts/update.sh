@@ -19,6 +19,7 @@ else
 fi
 
 echo "[Aclex] Rebuilding and rolling out updated containers..."
+chmod 644 migrations/*.sql deploy/redis/redis.conf.template 2>/dev/null || true
 docker compose pull postgres redis
 
 # 2) Apply every migration in order. All migrations are idempotent

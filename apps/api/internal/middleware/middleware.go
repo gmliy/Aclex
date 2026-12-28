@@ -234,6 +234,21 @@ func IsTrustedProxyRequest(cfg *config.Config, r *http.Request) bool {
 	return isTrustedProxy(net.ParseIP(remoteHost), parseTrustedProxyNets(cfg.TrustedProxyCIDRs))
 }
 
+// ClientIP returns the caller's IP address, consulting proxy forwarding headers
+// ONLY when the direct peer belongs to cfg.TrustedProxyCIDRs.
+func ClientIP(cfg *config.Config, r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	var trustedNets []*net.IPNet
+	trustCF := false
+	if cfg != nil {
+		trustedNets = parseTrustedProxyNets(cfg.TrustedProxyCIDRs)
+		trustCF = cfg.TrustCloudflareHeaders
+	}
+	return clientIP(r, trustedNets, trustCF)
+}
+
 func clientIP(r *http.Request, trustedNets []*net.IPNet, trustCloudflare bool) string {
 	remoteHost := r.RemoteAddr
 	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {

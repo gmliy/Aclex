@@ -12,16 +12,14 @@ if [ -f .env ]; then
 fi
 
 API_PORT="${API_PORT:-8080}"
-WEB_PORT="${WEB_PORT:-3000}"
 API_URL="${API_URL:-http://127.0.0.1:${API_PORT}}"
-WEB_URL="${WEB_URL:-http://127.0.0.1:${WEB_PORT}}"
 
 echo "[Aclex] Checking API health (${API_URL}/api/v1/system/health)..."
 curl -fsS "${API_URL}/api/v1/system/health" | head -c 300
 echo ""
 
-echo "[Aclex] Checking Web console (${WEB_URL})..."
-curl -fsSI "${WEB_URL}" | head -n 1
+echo "[Aclex] Checking Web console (${API_URL}/)..."
+curl -fsSI "${API_URL}/" | head -n 1
 
 if command -v docker >/dev/null 2>&1; then
   echo "[Aclex] Container status:"

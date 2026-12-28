@@ -32,6 +32,8 @@ from app.ffmpeg_ops import (
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [media-worker] %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("aclex.media_worker")
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
@@ -50,7 +52,7 @@ def _env_int(key: str, default: int, minimum: Optional[int] = None) -> int:
 
 
 MEDIA_WORKER_CONCURRENCY = _env_int("MEDIA_WORKER_CONCURRENCY", 2, minimum=1)
-APP_VERSION = os.getenv("APP_VERSION", "0.3.0")
+APP_VERSION = os.getenv("APP_VERSION", "0.4.0")
 WORKER_ID = f"media-worker-{socket.gethostname()}"
 
 _active_lock = threading.Lock()
@@ -528,6 +530,7 @@ PLATFORM_LABELS = {
     "youtube": "YouTube",
     "yy": "YY",
     "douyu": "斗鱼",
+    "huya": "虎牙",
     "netease_cc": "网易CC",
     "longzhu": "龙珠",
     "soop": "SOOP",
@@ -561,6 +564,8 @@ def _get_recording_meta(session_id: str) -> Dict[str, Any]:
                     "room_url": str(data.get("room_url") or "").strip(),
                     "room_id": str(data.get("room_id") or "").strip(),
                     "avatar_url": str(data.get("avatar_url") or "").strip(),
+                    "platform_code": str(data.get("platform_code") or "").strip(),
+                    "skip_ai_snapshot": bool(data.get("skip_ai_snapshot")),
                     "snapshot_count": snap_count,
                     "ai_snapshot": ai_snapshot,
                 }
@@ -586,6 +591,7 @@ def _extract_and_prepare_recording_snapshots(
     check: Dict[str, Any],
     snapshot_count: int,
     ai_config: Optional[Dict[str, Any]] = None,
+    platform_code: str = "",
 ) -> tuple[Optional[str], List[Dict[str, Any]]]:
     """Extract HD snapshots for a finished recording and derive an upgraded video cover.
 
@@ -611,6 +617,7 @@ def _extract_and_prepare_recording_snapshots(
             width=check.get("width"),
             height=check.get("height"),
             ai_config=ai_config,
+            platform_code=platform_code,
         )
         if not selected:
             return None, []
@@ -790,8 +797,16 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
             merge_ts_segments(segments, out_path)
             check = verify_integrity(out_path)
             if check.get("verified"):
+                plat_code = str(job.get("platform_code") or meta.get("platform_code") or "").strip().lower()
                 cover_rel, prepared_snapshots = _extract_and_prepare_recording_snapshots(
-                    out_path, session_id, file_stem, ts_file, check, snapshot_count, ai_config=ai_snapshot_cfg
+                    out_path,
+                    session_id,
+                    file_stem,
+                    ts_file,
+                    check,
+                    snapshot_count,
+                    ai_config=ai_snapshot_cfg,
+                    platform_code=plat_code,
                 )
                 if not cover_rel:
                     cover_rel = _try_extract_cover(out_path, f"rec_{session_id[:12]}")
@@ -960,6 +975,115 @@ def _finalize_recording(job: Dict[str, Any]) -> None:
             logger.warning("keeping recording segments for session %s in %s", session_id, temp_dir)
 
 
+def _recurate_recording_snapshots(job: Dict[str, Any]) -> None:
+    """Re-run AI / local cover & highlight snapshot curation on an existing local recording."""
+    media_id = str(job.get("media_id") or "").strip()
+    uuid.UUID(media_id)
+    user_id = str(job.get("user_id") or "").strip()
+    session_id = str(job.get("session_id") or "").strip()
+    rel_storage = str(job.get("storage_path") or "").strip()
+    if not rel_storage:
+        return
+    video_path = (STORAGE_ROOT / rel_storage).resolve()
+    try:
+        _ensure_within_dir(video_path, STORAGE_ROOT)
+    except ValueError:
+        logger.warning("recurate rejected unsafe storage_path: %s", rel_storage)
+        return
+    if not video_path.is_file():
+        logger.warning("recurate skipped because local video is missing: %s", rel_storage)
+        return
+
+    meta = _get_recording_meta(session_id) if session_id else {}
+    snapshot_count = meta.get("snapshot_count") if isinstance(meta.get("snapshot_count"), int) and meta["snapshot_count"] > 0 else 6
+    ai_snapshot_cfg = meta.get("ai_snapshot") if isinstance(meta.get("ai_snapshot"), dict) else None
+    plat_code = str(job.get("platform_code") or meta.get("platform_code") or "").strip().lower()
+    display_name = str(meta.get("streamer_name") or job.get("title") or video_path.stem).strip()
+    safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', "_", display_name).strip(" ._")[:60] or video_path.stem[:40]
+    platform_label = PLATFORM_LABELS.get(plat_code, "")
+    file_stem = f"{platform_label}_{safe_name}" if platform_label else safe_name
+    ts_file = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d-%H-%M")
+
+    check = verify_integrity(video_path)
+    if not check.get("verified"):
+        logger.warning("recurate failed integrity check for media %s", media_id)
+        return
+
+    tag_id = session_id or media_id
+    cover_rel, prepared_snapshots = _extract_and_prepare_recording_snapshots(
+        video_path,
+        tag_id,
+        file_stem,
+        ts_file,
+        check,
+        snapshot_count,
+        ai_config=ai_snapshot_cfg,
+        platform_code=plat_code,
+    )
+    if cover_rel:
+        try:
+            resp = _http_client.patch(
+                f"{API_INTERNAL_URL}/api/v1/internal/media/{media_id}/cover",
+                headers=_headers(),
+                json={"cover_path": cover_rel},
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            logger.info("recurated cover updated for media %s -> %s", media_id, cover_rel)
+        except Exception as exc:
+            logger.warning("failed to update recurated cover for media %s: %s", media_id, _redact_text(exc))
+            (STORAGE_ROOT / cover_rel).unlink(missing_ok=True)
+
+    room_url = str(meta.get("room_url") or "").strip()
+    room_id = str(meta.get("room_id") or "").strip()
+    avatar_url = str(meta.get("avatar_url") or "").strip()
+    for snap in prepared_snapshots:
+        snap_meta: Dict[str, Any] = {
+            "author": display_name,
+            "recording_session_id": session_id or media_id,
+            "snapshot_index": snap["snapshot_index"],
+            "snapshot_total": snap["snapshot_total"],
+            "captured_at_seconds": snap["captured_at_seconds"],
+        }
+        if room_url:
+            snap_meta["author_url"] = room_url
+        if room_id:
+            snap_meta["author_id"] = room_id
+        if avatar_url:
+            snap_meta["author_avatar"] = avatar_url
+        snap_payload: Dict[str, Any] = {
+            "user_id": user_id,
+            "media_type": "image",
+            "source_type": "recording_snapshot",
+            "source_task_id": session_id or None,
+            "platform_code": plat_code or None,
+            "source_url": room_url or None,
+            "title": display_name,
+            "file_name": snap["file_name"],
+            "storage_path": snap["storage_path"],
+            "mime_type": "image/jpeg",
+            "file_ext": "jpg",
+            "file_size_bytes": snap["file_size_bytes"],
+            "sha256_hash": snap.get("sha256_hash"),
+            "width": check.get("width"),
+            "height": check.get("height"),
+            "integrity_status": "verified",
+            "metadata": snap_meta,
+        }
+        if snap.get("cover_path"):
+            snap_payload["cover_path"] = snap["cover_path"]
+        try:
+            _register_media(snap_payload)
+        except Exception as snap_exc:
+            logger.warning("failed to register recurated snapshot %s: %s", snap["file_name"], _redact_text(snap_exc))
+            try:
+                Path(snap["dest_path"]).unlink(missing_ok=True)
+                if snap.get("cover_path"):
+                    (STORAGE_ROOT / snap["cover_path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 _inflight_lock = threading.Lock()
 _inflight_jobs: set = set()
 
@@ -967,7 +1091,7 @@ _inflight_jobs: set = set()
 def _handle_job(job: Dict[str, Any], rdb: Optional[redis.Redis] = None) -> None:
     # Duplicate delivery of the same finalize job must not run twice
     # concurrently (double registration / same-name landing races).
-    job_key = str(job.get("session_id") or job.get("task_id") or "")
+    job_key = str(job.get("media_id") if job.get("job_type") == "recording_recurate" else (job.get("session_id") or job.get("task_id") or ""))
     if job_key:
         with _inflight_lock:
             if job_key in _inflight_jobs:
@@ -975,8 +1099,11 @@ def _handle_job(job: Dict[str, Any], rdb: Optional[redis.Redis] = None) -> None:
                 return
             _inflight_jobs.add(job_key)
     try:
-        if job.get("job_type") == "recording_finalize":
+        jtype = job.get("job_type")
+        if jtype == "recording_finalize":
             _finalize_recording(job)
+        elif jtype == "recording_recurate":
+            _recurate_recording_snapshots(job)
         else:
             _finalize_download(job, rdb=rdb)
     except Exception as exc:

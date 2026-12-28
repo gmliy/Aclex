@@ -73,6 +73,8 @@ func (r *Runner) runCycle(ctx context.Context) {
 	r.dispatchLiveRoomChecks(cycleCtx)
 	r.recoverStuckTasks(cycleCtx)
 	r.monitorWorkersAndDisk(cycleCtx)
+	r.pruneLiveMonitorTasks(cycleCtx)
+	r.cleanupOldSyncedLocalFiles(cycleCtx)
 	if r.Notifier != nil {
 		r.Notifier.CheckAndSendScheduledDailySummaries(cycleCtx, r.Cfg.StorageRoot)
 		go r.checkScheduledCookies(ctx)
@@ -97,15 +99,19 @@ func (r *Runner) dispatchLiveRoomChecks(ctx context.Context) {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	rows, err := tx.Query(ctx, `
-		SELECT lr.id::text, lr.user_id::text, lr.platform_code, lr.room_url, lr.auto_record, lr.check_interval_seconds
+		SELECT lr.id::text, lr.user_id::text, lr.platform_code, lr.room_url, lr.auto_record,
+		       lr.check_interval_seconds, COALESCE(lr.record_rules, '{}'::jsonb),
+		       COALESCE(us.preferences->>'tg_timezone', '')
 		FROM live_rooms lr
 		JOIN platforms p ON p.code = lr.platform_code AND p.enabled = TRUE
+		LEFT JOIN user_settings us ON us.user_id = lr.user_id
 		WHERE lr.monitor_enabled = TRUE
 		  AND (lr.next_check_at IS NULL OR lr.next_check_at <= NOW())
 		  AND NOT EXISTS (
 		      SELECT 1 FROM recording_sessions rs
 		      WHERE rs.live_room_id = lr.id
 		        AND rs.status IN ('pending', 'queued', 'running', 'retrying')
+		        AND rs.ended_at IS NULL
 		  )
 		ORDER BY lr.next_check_at ASC NULLS FIRST
 		LIMIT 50
@@ -122,16 +128,21 @@ func (r *Runner) dispatchLiveRoomChecks(ctx context.Context) {
 		roomURL      string
 		autoRecord   bool
 		intervalSec  int
+		inWindow     bool
 	}
+	now := time.Now()
 	var rooms []dueRoom
 	for rows.Next() {
 		var rm dueRoom
-		if err := rows.Scan(&rm.roomID, &rm.userID, &rm.platformCode, &rm.roomURL, &rm.autoRecord, &rm.intervalSec); err != nil {
+		var rulesRaw json.RawMessage
+		var tz string
+		if err := rows.Scan(&rm.roomID, &rm.userID, &rm.platformCode, &rm.roomURL, &rm.autoRecord, &rm.intervalSec, &rulesRaw, &tz); err != nil {
 			continue
 		}
 		if rm.intervalSec < 15 {
 			rm.intervalSec = 60
 		}
+		rm.inWindow = roomWithinScheduleWindow(rulesRaw, tz, now)
 		rooms = append(rooms, rm)
 	}
 	if err := rows.Err(); err != nil {
@@ -162,6 +173,9 @@ func (r *Runner) dispatchLiveRoomChecks(ctx context.Context) {
 
 	dispatched := 0
 	for _, rm := range rooms {
+		if !rm.inWindow {
+			continue
+		}
 		if err := r.Queue.Enqueue(ctx, queue.QueueLiveMonitor, map[string]any{
 			"live_room_id":  rm.roomID,
 			"user_id":       rm.userID,
@@ -193,6 +207,7 @@ func (r *Runner) recoverStuckTasks(ctx context.Context) {
 	recoverTable := func(taskType, sql string, args ...any) int {
 		rows, err := r.DB.Pool.Query(ctx, sql, args...)
 		if err != nil {
+			r.Logger.Error("recoverStuckTasks query failed", "task_type", taskType, "error", err)
 			return 0
 		}
 		defer rows.Close()
@@ -259,7 +274,7 @@ func (r *Runner) recoverStuckTasks(ctx context.Context) {
 		UPDATE recording_sessions
 		SET status = 'interrupted', error_message = 'recorder worker timeout or restart detected by scheduler', ended_at = NOW(), ffmpeg_pid = NULL
 		WHERE status = 'running'
-		  AND updated_at < NOW() - ((CASE WHEN ffmpeg_pid IS NULL THEN $2 ELSE $1 END) * INTERVAL '1 minute')
+		  AND updated_at < NOW() - make_interval(mins => CASE WHEN ffmpeg_pid IS NULL THEN $2::int ELSE $1::int END)
 		RETURNING id::text, user_id::text
 	`, timeoutMins, mergeGraceMinutes(timeoutMins))
 	// Queued tasks are no longer failed just for waiting: a task still
@@ -798,7 +813,7 @@ func (r *Runner) checkScheduledCookies(parentCtx context.Context) {
 		var codes []string
 		for rows.Next() {
 			var code string
-			if rows.Scan(&code) == nil && code != "" && notify.IsPlatformCookieRequired(code) {
+			if rows.Scan(&code) == nil && code != "" {
 				codes = append(codes, code)
 			}
 		}
@@ -848,15 +863,188 @@ func (r *Runner) checkScheduledCookies(parentCtx context.Context) {
 
 			if h.Healthy {
 				r.Notifier.ClearCookieExpiredCooldown(ctx, u.UserID, code)
-			} else if cs == "expired" || cs == "invalid_format" || notify.IsCookieErrorText(h.Error) {
+			} else if cs == "expired" || cs == "invalid_format" || (cs == "missing" && notify.IsPlatformCookieRequired(code)) || notify.IsCookieErrorText(h.Error) {
 				r.Notifier.NotifyCookieExpired(u.UserID, notify.CookieExpiredEvent{
 					PlatformCode: code,
 					Account:      strings.TrimSpace(h.Account),
 					Reason:       strings.TrimSpace(h.Error),
 					Source:       "定时 Cookie 巡检",
+					ForceAlert:   cs == "expired" || cs == "invalid_format",
 				})
 			}
 		}
+	}
+}
+
+// roomWithinScheduleWindow checks optional record_rules.schedule_start / schedule_end (HH:MM).
+// When unset or invalid, monitoring runs 24/7 (returns true).
+func roomWithinScheduleWindow(rulesRaw json.RawMessage, tz string, now time.Time) bool {
+	if len(rulesRaw) == 0 {
+		return true
+	}
+	var rules map[string]any
+	if json.Unmarshal(rulesRaw, &rules) != nil || rules == nil {
+		return true
+	}
+	startStr, _ := rules["schedule_start"].(string)
+	endStr, _ := rules["schedule_end"].(string)
+	startStr = strings.TrimSpace(startStr)
+	endStr = strings.TrimSpace(endStr)
+	if startStr == "" || endStr == "" {
+		return true
+	}
+	parseHM := func(s string) (int, bool) {
+		parts := strings.Split(s, ":")
+		if len(parts) != 2 {
+			return 0, false
+		}
+		h, e1 := strconv.Atoi(parts[0])
+		m, e2 := strconv.Atoi(parts[1])
+		if e1 != nil || e2 != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+			return 0, false
+		}
+		return h*60 + m, true
+	}
+	sMins, ok1 := parseHM(startStr)
+	eMins, ok2 := parseHM(endStr)
+	if !ok1 || !ok2 || sMins == eMins {
+		return true
+	}
+	if strings.TrimSpace(tz) == "" {
+		tz = notify.DefaultTimezone
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil || loc == nil {
+		loc = time.FixedZone("CST", 8*3600)
+	}
+	localNow := now.In(loc)
+	curMins := localNow.Hour()*60 + localNow.Minute()
+	if sMins < eMins {
+		return curMins >= sMins && curMins < eMins
+	}
+	return curMins >= sMins || curMins < eMins
+}
+
+// pruneLiveMonitorTasks deletes historical live_monitor_tasks rows older than
+// 3 days in bounded batches so the table cannot grow without bound.
+func (r *Runner) pruneLiveMonitorTasks(ctx context.Context) {
+	if r.DB == nil || r.DB.Pool == nil {
+		return
+	}
+	if r.Queue != nil && r.Queue.RDB != nil {
+		ok, err := r.Queue.RDB.SetNX(ctx, "aclex:scheduler:prune_monitor_tasks", "1", time.Hour).Result()
+		if err == nil && !ok {
+			return
+		}
+	}
+	tag, err := r.DB.Pool.Exec(ctx, `
+		DELETE FROM live_monitor_tasks
+		WHERE id IN (
+			SELECT id FROM live_monitor_tasks
+			WHERE checked_at < NOW() - INTERVAL '3 days'
+			ORDER BY checked_at ASC
+			LIMIT 5000
+		)
+	`)
+	if err != nil {
+		r.Logger.Warn("failed to prune old live_monitor_tasks", "error", err)
+		return
+	}
+	if tag.RowsAffected() > 0 {
+		r.Logger.Info("pruned old live_monitor_tasks", "deleted", tag.RowsAffected())
+	}
+}
+
+// cleanupOldSyncedLocalFiles removes local copies of media files that have been
+// successfully synced to remote storage for longer than the user's configured
+// auto_clean_synced_days (> 0). Disabled by default (0).
+func (r *Runner) cleanupOldSyncedLocalFiles(ctx context.Context) {
+	if r.DB == nil || r.DB.Pool == nil || strings.TrimSpace(r.Cfg.StorageRoot) == "" {
+		return
+	}
+	if r.Queue != nil && r.Queue.RDB != nil {
+		ok, err := r.Queue.RDB.SetNX(ctx, "aclex:scheduler:cleanup_synced_local", "1", 6*time.Hour).Result()
+		if err == nil && !ok {
+			return
+		}
+	}
+	store, err := storage.NewLocalStorage(r.Cfg.StorageRoot)
+	if err != nil {
+		return
+	}
+	uRows, err := r.DB.Pool.Query(ctx, `
+		SELECT user_id::text, (preferences->>'auto_clean_synced_days')::int
+		FROM user_settings
+		WHERE preferences->>'auto_clean_synced_days' ~ '^[0-9]{1,4}$'
+		  AND (preferences->>'auto_clean_synced_days')::int > 0
+	`)
+	if err != nil {
+		return
+	}
+	type cleanPolicy struct {
+		userID string
+		days   int
+	}
+	var policies []cleanPolicy
+	for uRows.Next() {
+		var p cleanPolicy
+		if uRows.Scan(&p.userID, &p.days) == nil && p.days > 0 {
+			policies = append(policies, p)
+		}
+	}
+	uRows.Close()
+
+	cleaned := 0
+	for _, pol := range policies {
+		rows, qErr := r.DB.Pool.Query(ctx, `
+			SELECT id::text, storage_path, file_size_bytes, COALESCE(metadata->'upload'->>'provider', 'openlist')
+			FROM media_files
+			WHERE user_id = $1::uuid
+			  AND upload_status = 'synced'
+			  AND storage_backend = 'local'
+			  AND updated_at < NOW() - make_interval(days => $2::int)
+			LIMIT 50
+		`, pol.userID, pol.days)
+		if qErr != nil {
+			continue
+		}
+		type item struct {
+			id, path, provider string
+			size               int64
+		}
+		var items []item
+		for rows.Next() {
+			var it item
+			if rows.Scan(&it.id, &it.path, &it.size, &it.provider) == nil {
+				items = append(items, it)
+			}
+		}
+		rows.Close()
+
+		for _, it := range items {
+			if it.path == "" {
+				continue
+			}
+			var refs int
+			if r.DB.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM media_files WHERE id <> $1::uuid AND (storage_path = $2 OR cover_path = $2)`, it.id, it.path).Scan(&refs) == nil && refs == 0 {
+				_ = store.Delete(ctx, it.path)
+			}
+			backend := strings.ToLower(strings.TrimSpace(it.provider))
+			if backend != "openlist" && backend != "r2" && backend != "s3" {
+				backend = "openlist"
+			}
+			if _, updErr := r.DB.Pool.Exec(ctx, `
+				UPDATE media_files SET storage_backend = $2, updated_at = NOW() WHERE id = $1::uuid AND storage_backend = 'local'
+			`, it.id, backend); updErr == nil {
+				if it.size > 0 {
+					_, _ = r.DB.Pool.Exec(ctx, `UPDATE users SET used_storage_bytes = GREATEST(0, used_storage_bytes - $2) WHERE id = $1::uuid`, pol.userID, it.size)
+				}
+				cleaned++
+			}
+		}
+	}
+	if cleaned > 0 {
+		r.Logger.Info("cleaned expired synced local media copies", "count", cleaned)
 	}
 }
 

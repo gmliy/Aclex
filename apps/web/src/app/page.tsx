@@ -45,7 +45,7 @@ interface ContainerStat {
 
 const CONTAINER_LABELS: Record<string, { zh: string; en: string }> = {
   web: { zh: "Web 前端", en: "Web UI" },
-  api: { zh: "核心服务 (API)", en: "Core API" },
+  api: { zh: "核心服务 (API + Web)", en: "Core (API + Web)" },
   parser: { zh: "解析与处理", en: "Parser & Worker" },
   recorder: { zh: "录制服务", en: "Recorder" },
   "media-worker": { zh: "媒体处理", en: "Media Worker" },

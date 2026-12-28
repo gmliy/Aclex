@@ -197,7 +197,7 @@ export async function triggerMediaCoverDownload(
   document.body.removeChild(link);
 }
 
-export type ParseMediaPart = "image" | "video" | "mov" | "livp" | "motion";
+export type ParseMediaPart = "image" | "video" | "mov" | "livp" | "motion" | "audio";
 
 export function buildParseMediaUrlWithToken(
   taskId: string,
@@ -208,12 +208,14 @@ export function buildParseMediaUrlWithToken(
     all?: boolean;
     kind?: "thumb";
     part?: ParseMediaPart;
+    audioFormat?: "m4a" | "mp3";
     liveMode?: "motion" | "livp";
   }
 ): string {
   const params = new URLSearchParams({ token: ticket });
   if (opts?.kind) params.set("kind", opts.kind);
   if (opts?.part) params.set("part", opts.part);
+  if (opts?.audioFormat) params.set("audio_format", opts.audioFormat);
   if (opts?.liveMode) params.set("live_mode", opts.liveMode);
   if (opts?.all) params.set("all", "1");
   if (typeof opts?.index === "number" && opts.index > 0) params.set("index", String(opts.index));
@@ -229,6 +231,7 @@ export async function buildSignedParseMediaUrl(
     all?: boolean;
     kind?: "thumb";
     part?: ParseMediaPart;
+    audioFormat?: "m4a" | "mp3";
     liveMode?: "motion" | "livp";
   }
 ): Promise<string> {

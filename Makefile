@@ -1,8 +1,8 @@
 .PHONY: help build test web-build up down logs migrate health clean
 
 help:
-	@echo "Aclex v0.3.0 Makefile"
-	@echo "  make build     - Build all Go binaries (api, scheduler, recorder)"
+	@echo "Aclex v0.4.0 Makefile"
+	@echo "  make build     - Build Go binaries (api, recorder)"
 	@echo "  make test      - Run Go and Python unit tests"
 	@echo "  make web-build - Install, typecheck, and build web console"
 	@echo "  make up        - Start full stack via Docker Compose"
@@ -15,7 +15,6 @@ help:
 build:
 	mkdir -p bin
 	go build -o bin/aclex-api ./apps/api/cmd/api
-	go build -o bin/aclex-scheduler ./apps/scheduler/cmd/scheduler
 	go build -o bin/aclex-recorder ./apps/recorder/cmd/recorder
 
 test:
@@ -49,4 +48,4 @@ health:
 	./scripts/health-check.sh
 
 clean:
-	rm -rf bin apps/web/.next
+	rm -rf bin apps/web/.next apps/web/out

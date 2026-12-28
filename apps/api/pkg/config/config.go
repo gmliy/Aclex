@@ -40,6 +40,8 @@ type Config struct {
 	TrustCloudflareHeaders    bool
 	AllowUnauthenticatedAdmin bool
 	ParserServiceURL          string
+	APIInternalURL            string
+	WebStaticDir              string
 	StorageBackend            string
 	StorageRoot               string
 	// Disk watermark for refusing new download/recording tasks.
@@ -64,7 +66,7 @@ type Config struct {
 }
 
 func Load() *Config {
-	origins := strings.Split(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:3000"), ",")
+	origins := strings.Split(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:8080"), ",")
 	for i := range origins {
 		origins[i] = strings.TrimSpace(origins[i])
 	}
@@ -78,7 +80,7 @@ func Load() *Config {
 	}
 	return &Config{
 		AppEnv:                    getEnv("APP_ENV", "development"),
-		AppVersion:                getEnv("APP_VERSION", "0.3.0"),
+		AppVersion:                getEnv("APP_VERSION", "0.4.0"),
 		LogLevel:                  getEnv("LOG_LEVEL", "info"),
 		APIHost:                   strings.TrimSpace(getEnv("API_HOST", "0.0.0.0")),
 		APIPort:                   strings.TrimSpace(getEnv("API_PORT", "8080")),
@@ -94,6 +96,8 @@ func Load() *Config {
 		TrustCloudflareHeaders:    getEnvBool("TRUST_CLOUDFLARE_HEADERS", false),
 		AllowUnauthenticatedAdmin: getEnvBool("ALLOW_UNAUTHENTICATED_ADMIN", false),
 		ParserServiceURL:          strings.TrimRight(getEnv("PARSER_SERVICE_URL", "http://localhost:8090"), "/"),
+		APIInternalURL:            strings.TrimRight(getEnv("API_INTERNAL_URL", "http://api:8080"), "/"),
+		WebStaticDir:              strings.TrimSpace(getEnv("WEB_STATIC_DIR", "")),
 		StorageBackend:            getEnv("STORAGE_BACKEND", "local"),
 		StorageRoot:               getEnv("STORAGE_ROOT", "./storage"),
 		DiskMinFreeGB:             getEnvFloat("DISK_MIN_FREE_GB", 5),

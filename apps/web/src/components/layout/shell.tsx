@@ -39,6 +39,7 @@ import { cn } from "@/lib/utils";
 import { useLocale } from "@/components/ui/locale-provider";
 import { ThemePreference, useTheme } from "@/components/ui/theme-provider";
 import { useToast } from "@/components/ui/toast-provider";
+import pkg from "../../../package.json";
 
 interface NavItem {
   href: string;
@@ -133,6 +134,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [authState, setAuthState] = useState<"checking" | "authenticated" | "unauthenticated" | "error">("checking");
   const [authRetry, setAuthRetry] = useState(0);
   const [liveCounts, setLiveCounts] = useState<{ recordings: number; tasks: number }>({ recordings: 0, tasks: 0 });
+  const [appVersion, setAppVersion] = useState<string>(pkg.version || "0.4.0");
   const { theme, resolvedTheme, setTheme } = useTheme();
   const { locale, toggleLocale, t } = useLocale();
   const cmdInputRef = useRef<HTMLInputElement | null>(null);
@@ -204,6 +206,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     } catch {
       // silent
     }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void apiFetch<{ version?: string }>("/api/v1/system/health")
+      .then((res) => {
+        const v = res.data?.version?.trim();
+        if (!cancelled && v) setAppVersion(v.replace(/^v/i, ""));
+      })
+      .catch(() => {
+        // keep package.json fallback version
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -440,7 +457,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               Aclex
             </span>
             <span className="text-[11px] text-fg-muted leading-none mt-0.5 tabular-nums">
-              v0.3.0
+              v{appVersion}
             </span>
           </div>
         </Link>

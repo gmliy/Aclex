@@ -601,6 +601,7 @@ def extract_recording_snapshots(
     height: Optional[int] = None,
     timeout: Optional[int] = None,
     ai_config: Optional[Dict[str, Any]] = None,
+    platform_code: str = "",
 ) -> List[Dict[str, Any]]:
     """Extract up to `count` crisp, well-lit, visually diverse HD JPEG snapshots spread across a recording.
 
@@ -617,7 +618,6 @@ def extract_recording_snapshots(
     target_count = max(1, int(count))
     per_shot_timeout = timeout if timeout is not None else _env_timeout("FFMPEG_THUMBNAIL_TIMEOUT_SECONDS", 60, 10)
     work_dir.mkdir(parents=True, exist_ok=True)
-
     ai_active = (
         isinstance(ai_config, dict)
         and bool(ai_config.get("enabled"))
@@ -751,15 +751,16 @@ def extract_recording_snapshots(
         if len(pool) > target_count:
             pool.sort(key=lambda c: c["timestamp_seconds"])
             try:
-                from app.ai_picker import pick_snapshots_with_ai
+                from app.ai_picker import pick_snapshots_with_ai_detailed
             except Exception:
-                pick_snapshots_with_ai = None
+                pick_snapshots_with_ai_detailed = None
 
-            if pick_snapshots_with_ai is not None and ai_config is not None:
+            if pick_snapshots_with_ai_detailed is not None and ai_config is not None:
                 num_batches = max(1, int(math.ceil(len(pool) / 16.0)))
                 batch_picks: List[Dict[str, Any]] = []
                 batch_covers: List[Dict[str, Any]] = []
                 ai_succeeded_any = False
+                ai_refused = False
 
                 for b_idx in range(num_batches):
                     start_i = (b_idx * len(pool)) // num_batches
@@ -775,30 +776,36 @@ def extract_recording_snapshots(
                         batch_picks.extend(sub_pool)
                         continue
 
-                    sheet_path = work_dir / f"contact_sheet_{b_idx}.jpg"
-                    built_sheet = build_snapshot_contact_sheet(
-                        [c["path"] for c in sub_pool],
-                        sheet_path,
-                        tile_size=420,
-                        timeout=per_shot_timeout,
-                    )
                     picked_sub: List[Dict[str, Any]] = []
-                    if built_sheet is not None:
-                        picked_indices = pick_snapshots_with_ai(
-                            built_sheet,
-                            total=len(sub_pool),
-                            count=sub_quota,
-                            ai_config=ai_config,
+                    if not ai_refused:
+                        sheet_path = work_dir / f"contact_sheet_{b_idx}.jpg"
+                        built_sheet = build_snapshot_contact_sheet(
+                            [c["path"] for c in sub_pool],
+                            sheet_path,
+                            tile_size=420,
+                            timeout=per_shot_timeout,
                         )
-                        sheet_path.unlink(missing_ok=True)
-                        if picked_indices:
-                            ai_succeeded_any = True
-                            picked_sub = [sub_pool[i - 1] for i in picked_indices]
-                            batch_covers.append(picked_sub[0])
-                            if len(picked_sub) < sub_quota:
-                                chosen_sub = {c["path"] for c in picked_sub}
-                                rem_sub = [c for c in sub_pool if c["path"] not in chosen_sub]
-                                picked_sub.extend(_select_diverse_snapshots(rem_sub, sub_quota - len(picked_sub)))
+                        if built_sheet is not None:
+                            ai_res = pick_snapshots_with_ai_detailed(
+                                built_sheet,
+                                total=len(sub_pool),
+                                count=sub_quota,
+                                ai_config=ai_config,
+                            )
+                            sheet_path.unlink(missing_ok=True)
+                            picked_indices = ai_res.get("picked")
+                            if picked_indices:
+                                ai_succeeded_any = True
+                                picked_sub = [sub_pool[i - 1] for i in picked_indices]
+                                batch_covers.append(picked_sub[0])
+                                if len(picked_sub) < sub_quota:
+                                    chosen_sub = {c["path"] for c in picked_sub}
+                                    rem_sub = [c for c in sub_pool if c["path"] not in chosen_sub]
+                                    picked_sub.extend(_select_diverse_snapshots(rem_sub, sub_quota - len(picked_sub)))
+                            elif ai_res.get("refused"):
+                                # Safety refusal on first batch: short-circuit remaining batches
+                                # immediately instead of wasting API calls and seconds.
+                                ai_refused = True
                     if not picked_sub:
                         picked_sub = _select_diverse_snapshots(sub_pool, sub_quota)
                     batch_picks.extend(picked_sub)
@@ -812,7 +819,28 @@ def extract_recording_snapshots(
                             selected.append(c)
                             if len(selected) >= target_count:
                                 break
-                    if batch_covers:
+                    if len(batch_covers) >= 2 and not ai_refused:
+                        tie_sheet = work_dir / "contact_sheet_tiebreak.jpg"
+                        built_tie = build_snapshot_contact_sheet(
+                            [c["path"] for c in batch_covers],
+                            tie_sheet,
+                            tile_size=420,
+                            timeout=per_shot_timeout,
+                        )
+                        if built_tie is not None:
+                            tie_res = pick_snapshots_with_ai_detailed(
+                                built_tie,
+                                total=len(batch_covers),
+                                count=1,
+                                ai_config=ai_config,
+                                timeout=30.0,
+                                cover_tiebreak=True,
+                            )
+                            tie_sheet.unlink(missing_ok=True)
+                            tie_picked = tie_res.get("picked")
+                            if tie_picked:
+                                ai_best_path = batch_covers[tie_picked[0] - 1]["path"]
+                    if ai_best_path is None and batch_covers:
                         ai_best_path = max(batch_covers, key=lambda c: c["score"])["path"]
 
     if not selected:

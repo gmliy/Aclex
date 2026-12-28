@@ -98,6 +98,10 @@ func main() {
 	handleAuth("POST /api/v1/platforms/{code}/credentials", srv.SavePlatformCredentials)
 	handleAuth("DELETE /api/v1/platforms/{code}/credentials/{label}", srv.DeletePlatformCredential)
 	handleAuth("POST /api/v1/platforms/{code}/health-check", srv.CheckPlatformHealth)
+	handleAuth("GET /api/v1/platforms/kuaishou/cookie-pool", srv.GetKuaishouCookiePoolStatus)
+
+	// Shortcuts helper routes
+	handleAuth("POST /api/v1/shortcuts/add-room", srv.ShortcutAddLiveRoom)
 
 	// Video & Image Parser
 	handleAuth("POST /api/v1/parser/auto", srv.SyncAutoParse)
@@ -123,6 +127,7 @@ func main() {
 	handleAuth("DELETE /api/v1/recordings", srv.ClearFinishedRecordings)
 	handleAuth("POST /api/v1/recordings", srv.StartRecording)
 	handleAuth("POST /api/v1/recordings/{id}/stop", srv.StopRecording)
+	handleAuth("POST /api/v1/recordings/{id}/retry-merge", srv.RetryRecordingMerge)
 	handleAuth("DELETE /api/v1/recordings/{id}", srv.DeleteRecording)
 
 	// Media Library
@@ -139,15 +144,18 @@ func main() {
 	handleAuth("POST /api/v1/media/{id}/upload-storage", srv.UploadMediaToObjectStorage)
 	handleAuth("POST /api/v1/media/{id}/cancel-upload", srv.CancelMediaUpload)
 	handleAuth("POST /api/v1/media/{id}/retry-upload", srv.RetryMediaUpload)
+	handleAuth("POST /api/v1/media/{id}/re-curate-snapshots", srv.RecurateMediaSnapshots)
 
 	// OpenList & Remote Storage
 	handleAuth("GET /api/v1/openlist/dirs", srv.ListOpenListDirs)
 	handleAuth("POST /api/v1/storage/test", srv.TestStorageConnection)
 	handleAuth("POST /api/v1/settings/ai-snapshot/test", srv.TestAISnapshotConfig)
 
-	// Notifications (Telegram)
+	// Notifications (Telegram, Bark, Webhook)
 	handleAuth("POST /api/v1/notifications/telegram/test", srv.TestTelegramNotification)
 	handleAuth("POST /api/v1/notifications/telegram/daily-summary", srv.SendTelegramDailySummary)
+	handleAuth("POST /api/v1/notifications/bark/test", srv.TestBarkNotification)
+	handleAuth("POST /api/v1/notifications/webhook/test", srv.TestWebhookNotification)
 
 	// Unified Tasks, SSE, System, Workers
 	handleAuth("GET /api/v1/tasks", srv.ListUnifiedTasks)
@@ -164,11 +172,26 @@ func main() {
 	mux.Handle("POST /api/v1/internal/workers/heartbeat", internalWrap(http.HandlerFunc(srv.WorkerHeartbeat)))
 	mux.Handle("PATCH /api/v1/internal/parse-tasks/{id}", internalWrap(http.HandlerFunc(srv.InternalUpdateParseTask)))
 	mux.Handle("POST /api/v1/internal/media", internalWrap(http.HandlerFunc(srv.InternalRegisterMediaFile)))
+	mux.Handle("PATCH /api/v1/internal/media/{id}/cover", internalWrap(http.HandlerFunc(srv.InternalUpdateMediaCover)))
 	mux.Handle("GET /api/v1/internal/credentials", internalWrap(http.HandlerFunc(srv.InternalGetPlatformCredential)))
 	mux.Handle("GET /api/v1/internal/live-rooms/{id}/recording-active", internalWrap(http.HandlerFunc(srv.InternalCheckLiveRoomRecordingActive)))
 	mux.Handle("PATCH /api/v1/internal/live-rooms/{id}/status", internalWrap(http.HandlerFunc(srv.InternalUpdateLiveRoomStatus)))
 	mux.Handle("GET /api/v1/internal/recordings/{id}/meta", internalWrap(http.HandlerFunc(srv.InternalGetRecordingMeta)))
 	mux.Handle("PATCH /api/v1/internal/recordings/{id}", internalWrap(http.HandlerFunc(srv.InternalUpdateRecording)))
+	mux.Handle("POST /api/v1/internal/notifications/recorder", internalWrap(http.HandlerFunc(srv.InternalRecorderNotification)))
+
+	// Serve built Next.js static Web UI directly from the Go API server when present
+	// (eliminates the separate Node.js web container).
+	webStaticDir := cfg.WebStaticDir
+	if webStaticDir == "" {
+		if info, statErr := os.Stat("/app/web/index.html"); statErr == nil && !info.IsDir() {
+			webStaticDir = "/app/web"
+		}
+	}
+	if webStaticDir != "" {
+		mux.Handle("/", handler.NewWebStaticHandler(webStaticDir))
+		logger.Info("serving static Web UI from API server", "dir", webStaticDir)
+	}
 
 	rootHandler := middleware.CORS(cfg.CORSAllowedOrigins)(
 		middleware.MaxBodySize(2 << 20)(
@@ -194,6 +217,12 @@ func main() {
 			runner.Start(schedCtx)
 		}()
 	}
+
+	schedWG.Add(1)
+	go func() {
+		defer schedWG.Done()
+		srv.StartTelegramBotLoop(schedCtx)
+	}()
 
 	go func() {
 		logger.Info("Aclex API server listening", "addr", httpServer.Addr, "version", cfg.AppVersion)

@@ -182,11 +182,20 @@ func (db *DB) EnsureSchema(ctx context.Context) error {
 			 '1.0.0', 'healthy', ARRAY['6.cn', 'v.6.cn', 'm.6.cn']),
 			('jiuxiu', '九秀', 'live', 'jiuxiu-native', TRUE,
 			 '{"live_status":true,"live_record":true}'::jsonb,
-			 '1.0.0', 'healthy', ARRAY['9xiu.com', 'm.9xiu.com'])
+			 '1.0.0', 'healthy', ARRAY['9xiu.com', 'm.9xiu.com']),
+			('huya', '虎牙', 'live', 'huya-native', TRUE,
+			 '{"live_status":true,"live_record":true}'::jsonb,
+			 '1.0.0', 'healthy', ARRAY['huya.com', 'www.huya.com', 'm.huya.com'])
 		ON CONFLICT (code) DO NOTHING
 	`)
 	if err != nil {
 		return fmt.Errorf("ensure new platform rows: %w", err)
+	}
+	if _, err := db.Pool.Exec(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_live_monitor_tasks_checked_at
+			ON live_monitor_tasks(checked_at)
+	`); err != nil {
+		return fmt.Errorf("ensure live_monitor_tasks checked_at index: %w", err)
 	}
 	return nil
 }

@@ -10,6 +10,7 @@ if [ ! -f .env ]; then
 fi
 
 mkdir -p storage/{tmp,videos,images,audio,recordings,covers,subtitles}
+chmod 644 migrations/*.sql deploy/redis/redis.conf.template 2>/dev/null || true
 if [ "$(id -u)" -eq 0 ]; then
   chown -R 10001:10001 storage
 elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then

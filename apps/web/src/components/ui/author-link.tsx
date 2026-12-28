@@ -192,6 +192,11 @@ export function resolveAuthorLinks(opts: {
           webUrl = `https://www.douyu.com/${encodeURIComponent(extractFirstHandle(rawId))}`;
         }
         break;
+      case "huya":
+        if (extractFirstHandle(rawId)) {
+          webUrl = `https://www.huya.com/${encodeURIComponent(extractFirstHandle(rawId))}`;
+        }
+        break;
       case "netease_cc":
         if (extractFirstHandle(rawId)) {
           webUrl = `https://cc.163.com/${encodeURIComponent(extractFirstHandle(rawId))}/`;

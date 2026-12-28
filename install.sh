@@ -376,9 +376,9 @@ server {
         proxy_send_timeout 3600s;
     }
 
-    # Next.js web console
+    # Aclex Web Console (served statically from unified API container)
     location / {
-        proxy_pass http://127.0.0.1:${web_port};
+        proxy_pass http://127.0.0.1:${api_port};
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -458,7 +458,7 @@ server {
 
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     add_header X-Content-Type-Options "nosniff" always;
-    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Frame-Options "DENY" always;
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 
     client_max_body_size 100m;
@@ -494,9 +494,9 @@ server {
         proxy_send_timeout 3600s;
     }
 
-    # Next.js web console
+    # Aclex Web Console (served statically from unified API container)
     location / {
-        proxy_pass http://127.0.0.1:${web_port};
+        proxy_pass http://127.0.0.1:${api_port};
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -799,6 +799,7 @@ if [[ "$REUSE_EXISTING_ENV" != "true" || ! -f .env ]]; then
   set_env_kv .env REDIS_PASSWORD "$RD_P"
   set_env_kv .env REDIS_URL "redis://:${RD_P}@redis:6379/0"
   set_env_kv .env INTERNAL_SERVICE_TOKEN "$INT_T"
+  set_env_kv .env WEBHOOK_SIGNING_SECRET "$(rand_hex 32)"
   set_env_kv .env GRAFANA_ADMIN_PASSWORD "$GRF_P"
   set_env_kv .env ADMIN_EMAIL "$ADMIN_EMAIL"
   set_env_kv .env ADMIN_USERNAME "$ADMIN_USERNAME"
@@ -819,19 +820,19 @@ if [[ "$USE_NGINX" == "true" ]]; then
   set_env_kv .env NEXT_PUBLIC_API_URL ""
   set_env_kv .env TRUSTED_PROXY_CIDRS "127.0.0.1,::1,172.16.0.0/12"
   if [[ "$USE_HTTPS" == "true" ]]; then
-    set_env_kv .env CORS_ALLOWED_ORIGINS "https://${DOMAIN},http://localhost:${WEB_PORT}"
+    set_env_kv .env CORS_ALLOWED_ORIGINS "https://${DOMAIN},http://localhost:${API_PORT}"
   elif [[ "$DOMAIN" != "_" && -n "$DOMAIN" ]]; then
-    set_env_kv .env CORS_ALLOWED_ORIGINS "http://${DOMAIN},http://localhost:${WEB_PORT}"
+    set_env_kv .env CORS_ALLOWED_ORIGINS "http://${DOMAIN},http://localhost:${API_PORT}"
   else
-    set_env_kv .env CORS_ALLOWED_ORIGINS "http://localhost:${WEB_PORT}"
+    set_env_kv .env CORS_ALLOWED_ORIGINS "http://localhost:${API_PORT}"
   fi
 else
-  # No Nginx: web/API ports bind 127.0.0.1 only (see compose.yaml), so the
+  # No Nginx: API/Web port binds 127.0.0.1 only (see compose.yaml), so the
   # console is reachable via localhost / SSH tunnel / a front reverse
   # proxy the operator adds themselves — not via the public IP directly.
   set_env_kv .env NEXT_PUBLIC_API_URL ""
   set_env_kv .env TRUSTED_PROXY_CIDRS "127.0.0.1,::1,172.16.0.0/12"
-  set_env_kv .env CORS_ALLOWED_ORIGINS "http://localhost:${WEB_PORT},http://127.0.0.1:${WEB_PORT}"
+  set_env_kv .env CORS_ALLOWED_ORIGINS "http://localhost:${API_PORT},http://127.0.0.1:${API_PORT}"
 fi
 chmod 600 .env
 
@@ -900,6 +901,7 @@ echo ""
 echo -e "${BOLD}==================== 4/4 构建并启动 Aclex 全套服务 ====================${NC}"
 
 mkdir -p storage/{tmp,videos,images,audio,recordings,covers,subtitles} backups
+chmod 644 migrations/*.sql deploy/redis/redis.conf.template 2>/dev/null || true
 chown -R 10001:10001 storage
 ok "存储目录权限已初始化 (UID/GID 10001)。"
 
@@ -918,7 +920,7 @@ info "等待 API 与 Web 控制台就绪..."
 READY="false"
 for _ in $(seq 1 45); do
   if curl -fsS "http://127.0.0.1:${API_PORT}/api/v1/system/health" >/dev/null 2>&1 \
-     && curl -fsSI "http://127.0.0.1:${WEB_PORT}/" >/dev/null 2>&1; then
+     && curl -fsSI "http://127.0.0.1:${API_PORT}/" >/dev/null 2>&1; then
     READY="true"
     break
   fi
@@ -966,9 +968,9 @@ elif [[ "$USE_NGINX" == "true" && -n "${PUBLIC_IPV4:-}" ]]; then
   # Nginx default server on port 80: reachable via the public IP, no port suffix
   ACCESS_URL="http://${PUBLIC_IPV4}"
 else
-  # No Nginx: compose binds web/API to 127.0.0.1 only, so a public-IP URL
+  # No Nginx: compose binds API/Web to 127.0.0.1 only, so a public-IP URL
   # would not answer. Report the address that actually works.
-  ACCESS_URL="http://127.0.0.1:${WEB_PORT}"
+  ACCESS_URL="http://127.0.0.1:${API_PORT}"
 fi
 
 echo ""
@@ -1015,8 +1017,8 @@ if [[ "$USE_HTTPS" == "true" ]]; then
 fi
 if [[ "$USE_NGINX" != "true" ]]; then
   echo -e "${YELLOW}访问说明：未启用 Nginx，Web/API 端口只监听 127.0.0.1，公网 IP 加端口打不开（这是有意的安全默认）。${NC}"
-  echo -e "  本机访问：${ACCESS_URL}；远程访问请用 SSH 隧道（ssh -L ${WEB_PORT}:127.0.0.1:${WEB_PORT} 服务器），"
-  echo -e "  或自行用 Caddy/Nginx/Cloudflare Tunnel 反代 127.0.0.1:${WEB_PORT}（API 同源 /api/ 反代到 127.0.0.1:${API_PORT}），"
+  echo -e "  本机访问：${ACCESS_URL}；远程访问请用 SSH 隧道（ssh -L ${API_PORT}:127.0.0.1:${API_PORT} 服务器），"
+  echo -e "  或自行用 Caddy/Nginx/Cloudflare Tunnel 反代 127.0.0.1:${API_PORT}，"
   echo -e "  或重新运行 aclex install 选择域名模式。"
 fi
 

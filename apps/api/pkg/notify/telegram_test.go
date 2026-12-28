@@ -223,3 +223,67 @@ func TestFormattersEscapeHTML(t *testing.T) {
 		t.Fatalf("false positive on non-cookie error")
 	}
 }
+
+func TestV040QuietHoursRetryBarkAndFormattedWebhooks(t *testing.T) {
+	// Platform display names include huya.
+	if PlatformDisplayName("huya") != "虎牙" {
+		t.Fatalf("missing huya platform display name")
+	}
+
+	// Quiet hours overnight (23:00 - 08:00) and daytime (13:00 - 15:00).
+	cfg := DefaultConfig()
+	cfg.QuietEnabled = true
+	cfg.QuietStart = "23:00"
+	cfg.QuietEnd = "08:00"
+	cfg.Timezone = "UTC"
+	if !cfg.InQuietHours(time.Date(2026, 12, 27, 23, 30, 0, 0, time.UTC)) {
+		t.Fatalf("23:30 should be inside overnight quiet hours")
+	}
+	if !cfg.InQuietHours(time.Date(2026, 12, 27, 3, 15, 0, 0, time.UTC)) {
+		t.Fatalf("03:15 should be inside overnight quiet hours")
+	}
+	if cfg.InQuietHours(time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)) {
+		t.Fatalf("12:00 should be outside overnight quiet hours")
+	}
+
+	// Telegram retry succeeds on 2nd attempt after transient 502.
+	attempts := 0
+	retrySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"ok":false,"description":"Bad Gateway"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":2}}`))
+	}))
+	defer retrySrv.Close()
+	cfg.BotToken = "123456:ABCDEF_valid_token"
+	cfg.ChatID = "12345"
+	cfg.APIBase = retrySrv.URL
+	if err := SendTelegramMessage(context.Background(), retrySrv.Client(), cfg, true, "<b>retry test</b>"); err != nil {
+		t.Fatalf("expected retry to succeed, got %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts)
+	}
+
+	// PlainTextFromHTML + formatted webhook serializers.
+	title, body := PlainTextFromHTML("🎬 <b>录制完成</b>\n<blockquote>主播 A &amp; B</blockquote>")
+	if title != "🎬 录制完成" || body != "主播 A & B" {
+		t.Fatalf("unexpected plain text: title=%q body=%q", title, body)
+	}
+	for _, fmtName := range []string{"discord", "feishu", "wecom", "dingtalk", "ntfy", "generic"} {
+		ct, raw, _, err := BuildFormattedWebhookPayload(fmtName, title, body, nil)
+		if err != nil || len(raw) == 0 || ct == "" {
+			t.Fatalf("format %s failed: err=%v ct=%q len=%d", fmtName, err, ct, len(raw))
+		}
+	}
+	if err := ValidateBarkDeviceKey("abcDEF123456"); err != nil {
+		t.Fatalf("valid bark device key rejected: %v", err)
+	}
+	if err := ValidateBarkDeviceKey("bad/key"); err == nil {
+		t.Fatalf("invalid bark device key accepted")
+	}
+}

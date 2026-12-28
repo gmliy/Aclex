@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -133,7 +136,7 @@ func sanitizeRecordRules(raw map[string]any) map[string]any {
 	return out
 }
 
-var schemelessDomainRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9-]+\.)?(?:douyin\.com|iesdouyin\.com|bilibili\.com|kuaishou\.com|twitch\.tv|youtube\.com|youtu\.be|yy\.com|douyu\.com|cc\.163\.com|longzhu\.com|sooplive\.co\.kr|sooplive\.com|afreecatv\.com|pandalive\.co\.kr|inke\.cn|huajiao\.com|6\.cn|9xiu\.com)/[^\s<>\"']+)`)
+var schemelessDomainRe = regexp.MustCompile(`(?i)\b((?:[a-z0-9-]+\.)?(?:douyin\.com|iesdouyin\.com|bilibili\.com|kuaishou\.com|huya\.com|twitch\.tv|youtube\.com|youtu\.be|yy\.com|douyu\.com|cc\.163\.com|longzhu\.com|sooplive\.co\.kr|sooplive\.com|afreecatv\.com|pandalive\.co\.kr|inke\.cn|huajiao\.com|6\.cn|9xiu\.com)/[^\s<>\"']+)`)
 
 var bilibiliUIDRe = regexp.MustCompile(`(?i)^(?:uid|mid)\s*[:：]?\s*(\d+)$`)
 
@@ -209,6 +212,8 @@ func normalizeLiveRoomInput(platformCode, raw string) string {
 		return "https://www.yy.com/" + id
 	case "douyu":
 		return "https://www.douyu.com/" + id
+	case "huya":
+		return "https://www.huya.com/" + id
 	case "netease_cc":
 		return "https://cc.163.com/" + id + "/"
 	case "longzhu":
@@ -305,7 +310,7 @@ func extractLiveRoomID(platformCode string, parsedURL *url.URL) string {
 			return parts[0]
 		}
 		return ""
-	case "yy", "douyu", "netease_cc", "v6cn", "jiuxiu":
+	case "yy", "huya", "douyu", "netease_cc", "v6cn", "jiuxiu":
 		if rid := strings.TrimSpace(parsedURL.Query().Get("rid")); rid != "" {
 			return rid
 		}
@@ -862,6 +867,7 @@ func (s *Server) InternalCheckLiveRoomRecordingActive(w http.ResponseWriter, r *
 			SELECT 1 FROM recording_sessions
 			WHERE live_room_id = $1::uuid
 			  AND status IN ('pending', 'queued', 'running', 'retrying')
+			  AND ended_at IS NULL
 		)
 	`, id).Scan(&active); err != nil {
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to check active recording status")
@@ -997,7 +1003,7 @@ func (s *Server) InternalUpdateLiveRoomStatus(w http.ResponseWriter, r *http.Req
 					canAutoRecord := true
 					if err := tx.QueryRow(r.Context(), `
 					SELECT COUNT(*) FROM recording_sessions
-					WHERE live_room_id = $1::uuid AND status IN ('pending', 'queued', 'running', 'retrying')
+					WHERE live_room_id = $1::uuid AND status IN ('pending', 'queued', 'running', 'retrying') AND ended_at IS NULL
 				`, id).Scan(&activeCount); err != nil {
 						s.Logger.Warn("failed to count active room recordings", "room_id", id, "error", err)
 						canAutoRecord = false
@@ -1241,18 +1247,18 @@ func (s *Server) InternalUpdateRecording(w http.ResponseWriter, r *http.Request)
 			go func(uid, recID, st string, errPtr *string, durPtr *int, sizePtr *int64) {
 				nCtx, nCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer nCancel()
-				var streamerName, streamTitle, platCode, fileName *string
+				var streamerName, streamTitle, platCode, fileName, coverRel *string
 				var dbDur *int
 				var dbSize *int64
 				var dbErr *string
 				_ = s.DB.Pool.QueryRow(nCtx, `
 					SELECT lr.streamer_name, rs.stream_title, lr.platform_code,
-					       mf.file_name, rs.duration_seconds, rs.file_size_bytes, rs.error_message
+					       mf.file_name, mf.cover_path, rs.duration_seconds, rs.file_size_bytes, rs.error_message
 					FROM recording_sessions rs
 					LEFT JOIN live_rooms lr ON lr.id = rs.live_room_id
 					LEFT JOIN media_files mf ON mf.id = rs.final_media_file_id
 					WHERE rs.id = $1::uuid
-				`, recID).Scan(&streamerName, &streamTitle, &platCode, &fileName, &dbDur, &dbSize, &dbErr)
+				`, recID).Scan(&streamerName, &streamTitle, &platCode, &fileName, &coverRel, &dbDur, &dbSize, &dbErr)
 
 				name := ""
 				if streamerName != nil && strings.TrimSpace(*streamerName) != "" {
@@ -1267,6 +1273,12 @@ func (s *Server) InternalUpdateRecording(w http.ResponseWriter, r *http.Request)
 				fName := ""
 				if fileName != nil {
 					fName = *fileName
+				}
+				coverAbs := ""
+				if coverRel != nil && strings.TrimSpace(*coverRel) != "" && s.Storage != nil {
+					if abs, rErr := s.Storage.ResolvePath(strings.TrimSpace(*coverRel)); rErr == nil {
+						coverAbs = abs
+					}
 				}
 				var dur int64
 				if durPtr != nil && *durPtr > 0 {
@@ -1293,6 +1305,7 @@ func (s *Server) InternalUpdateRecording(w http.ResponseWriter, r *http.Request)
 						FileSizeBytes:   size,
 						FileName:        fName,
 						AutoUploading:   autoUploading,
+						CoverPath:       coverAbs,
 					})
 				} else {
 					reason := ""
@@ -1514,7 +1527,7 @@ func (s *Server) StartRecording(w http.ResponseWriter, r *http.Request) {
 	var activeCount int
 	if err := tx.QueryRow(r.Context(), `
 		SELECT COUNT(*) FROM recording_sessions
-		WHERE live_room_id = $1::uuid AND status IN ('pending', 'queued', 'running', 'retrying')
+		WHERE live_room_id = $1::uuid AND status IN ('pending', 'queued', 'running', 'retrying') AND ended_at IS NULL
 	`, req.LiveRoomID).Scan(&activeCount); err != nil {
 		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to verify active room recordings")
 		return
@@ -1670,17 +1683,18 @@ func (s *Server) InternalGetRecordingMeta(w http.ResponseWriter, r *http.Request
 		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid recording session id")
 		return
 	}
-	var streamerName, streamTitle, roomURL, roomID, avatarURL string
-	var rawPrefs json.RawMessage
+	var streamerName, streamTitle, roomURL, roomID, avatarURL, platformCode string
+	var rawPrefs, rawRules json.RawMessage
 	err := s.DB.Pool.QueryRow(r.Context(), `
 		SELECT COALESCE(lr.streamer_name, ''), COALESCE(rs.stream_title, ''),
 		       COALESCE(lr.room_url, ''), COALESCE(lr.room_id, ''), COALESCE(lr.avatar_url, ''),
+		       COALESCE(lr.platform_code, ''), COALESCE(lr.record_rules, '{}'::jsonb),
 		       COALESCE(us.preferences, '{}'::jsonb)
 		FROM recording_sessions rs
 		LEFT JOIN live_rooms lr ON lr.id = rs.live_room_id
 		LEFT JOIN user_settings us ON us.user_id = rs.user_id
 		WHERE rs.id = $1::uuid
-	`, id).Scan(&streamerName, &streamTitle, &roomURL, &roomID, &avatarURL, &rawPrefs)
+	`, id).Scan(&streamerName, &streamTitle, &roomURL, &roomID, &avatarURL, &platformCode, &rawRules, &rawPrefs)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			response.Error(w, http.StatusNotFound, response.CodeNotFound, "recording session not found")
@@ -1695,28 +1709,279 @@ func (s *Server) InternalGetRecordingMeta(w http.ResponseWriter, r *http.Request
 		if json.Unmarshal(rawPrefs, &prefs) == nil {
 			if v, ok := prefs["recording_snapshot_count"].(float64); ok && int(v) >= 0 {
 				snapshotCount = int(v)
+				if snapshotCount > 60 {
+					snapshotCount = 60
+				}
+			}
+		}
+	}
+	skipRoomAI := false
+	if len(rawRules) > 0 {
+		var rules map[string]any
+		if json.Unmarshal(rawRules, &rules) == nil {
+			if b, ok := rules["skip_ai_snapshot"].(bool); ok && b {
+				skipRoomAI = true
 			}
 		}
 	}
 	aiCfg := parseAISnapshotConfig(prefs, s.Cfg.CredentialEncryptionKey)
 	out := map[string]any{
-		"streamer_name":  streamerName,
-		"stream_title":   streamTitle,
-		"room_url":       roomURL,
-		"room_id":        roomID,
-		"avatar_url":     avatarURL,
-		"snapshot_count": snapshotCount,
+		"streamer_name":    streamerName,
+		"stream_title":     streamTitle,
+		"room_url":         roomURL,
+		"room_id":          roomID,
+		"avatar_url":       avatarURL,
+		"platform_code":    platformCode,
+		"snapshot_count":   snapshotCount,
+		"skip_ai_snapshot": skipRoomAI,
 	}
-	if aiCfg.Enabled && aiCfg.APIKey != "" && aiCfg.APIBase != "" && aiCfg.Model != "" {
-		out["ai_snapshot"] = map[string]any{
-			"enabled":  true,
-			"api_base": aiCfg.APIBase,
-			"api_key":  aiCfg.APIKey,
-			"model":    aiCfg.Model,
-			"prompt":   aiCfg.Prompt,
+	if !skipRoomAI && aiCfg.Enabled && aiCfg.APIKey != "" && aiCfg.APIBase != "" && aiCfg.Model != "" {
+		aiMap := map[string]any{
+			"enabled":            true,
+			"api_base":           aiCfg.APIBase,
+			"api_key":            aiCfg.APIKey,
+			"model":              aiCfg.Model,
+			"prompt":             aiCfg.Prompt,
 		}
+		if aiCfg.FallbackAPIBase != "" && aiCfg.FallbackModel != "" && aiCfg.FallbackAPIKey != "" {
+			aiMap["fallback_api_base"] = aiCfg.FallbackAPIBase
+			aiMap["fallback_model"] = aiCfg.FallbackModel
+			aiMap["fallback_api_key"] = aiCfg.FallbackAPIKey
+		}
+		out["ai_snapshot"] = aiMap
 	}
 	response.OK(w, out)
+}
+
+// RetryRecordingMerge handles POST /api/v1/recordings/{id}/retry-merge:
+// re-enqueues media_postprocess for a failed or interrupted recording whose
+// captured .ts segment files still exist in temp_dir on disk.
+func (s *Server) RetryRecordingMerge(w http.ResponseWriter, r *http.Request) {
+	uid := middleware.UserIDFromContext(r.Context())
+	id := r.PathValue("id")
+	if !isValidUUID(id) {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid recording session id")
+		return
+	}
+	var status, platformCode, outputFormat string
+	var tempDir, streamTitle *string
+	err := s.DB.Pool.QueryRow(r.Context(), `
+		SELECT rs.status::text, COALESCE(lr.platform_code, ''), COALESCE(rs.output_format, 'mp4'),
+		       rs.temp_dir, rs.stream_title
+		FROM recording_sessions rs
+		LEFT JOIN live_rooms lr ON lr.id = rs.live_room_id
+		WHERE rs.id = $1::uuid AND rs.user_id = $2::uuid
+	`, id, uid).Scan(&status, &platformCode, &outputFormat, &tempDir, &streamTitle)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			response.Error(w, http.StatusNotFound, response.CodeNotFound, "recording session not found")
+			return
+		}
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to load recording session")
+		return
+	}
+	if status != "failed" && status != "interrupted" {
+		response.Error(w, http.StatusConflict, response.CodeConflict, "仅失败或中断的录制支持重新合并")
+		return
+	}
+	relDir := ""
+	if tempDir != nil {
+		relDir = strings.TrimSpace(*tempDir)
+	}
+	if relDir == "" {
+		relDir = filepath.Join("tmp", "rec_"+id)
+	}
+	absDir, rErr := s.Storage.ResolvePath(relDir)
+	if rErr != nil {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "录制临时目录路径无效")
+		return
+	}
+	entries, readErr := os.ReadDir(absDir)
+	if readErr != nil {
+		response.Error(w, http.StatusNotFound, response.CodeNotFound, "录制临时分片目录已不存在，无法重新合并")
+		return
+	}
+	tsCount := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".ts") {
+			if info, sErr := e.Info(); sErr == nil && info.Size() > 0 {
+				tsCount++
+			}
+		}
+	}
+	if tsCount == 0 {
+		response.Error(w, http.StatusNotFound, response.CodeNotFound, "未找到可用的 .ts 录播分片文件")
+		return
+	}
+
+	tag, err := s.DB.Pool.Exec(r.Context(), `
+		UPDATE recording_sessions
+		SET status = 'running', error_message = NULL, ended_at = COALESCE(ended_at, NOW()), updated_at = NOW(), ffmpeg_pid = NULL
+		WHERE id = $1::uuid AND user_id = $2::uuid AND status IN ('failed', 'interrupted')
+	`, id, uid)
+	if err != nil || tag.RowsAffected() == 0 {
+		response.Error(w, http.StatusConflict, response.CodeConflict, "无法切换录制状态，请刷新后重试")
+		return
+	}
+	title := ""
+	if streamTitle != nil {
+		title = strings.TrimSpace(*streamTitle)
+	}
+	if err := s.Queue.Enqueue(r.Context(), queue.QueueMediaPostprocess, map[string]any{
+		"job_type":      "recording_finalize",
+		"session_id":    id,
+		"user_id":       uid,
+		"platform_code": platformCode,
+		"stream_title":  title,
+		"temp_dir":      absDir,
+		"output_format": outputFormat,
+		"final_status":  "completed",
+	}); err != nil {
+		_, _ = s.DB.Pool.Exec(r.Context(), `
+			UPDATE recording_sessions SET status = 'failed', error_message = '重新加入合并队列失败' WHERE id = $1::uuid
+		`, id)
+		response.Error(w, http.StatusServiceUnavailable, response.CodeInternalError, "后处理队列不可用，请稍后重试")
+		return
+	}
+	_ = s.Queue.PublishEvent(r.Context(), queue.TaskEvent{
+		UserID:    uid,
+		TaskType:  "recording",
+		TaskID:    id,
+		EventType: "status_change",
+		Status:    "finalizing",
+		Message:   "重新提交录播分片合并",
+	})
+	response.OK(w, map[string]any{
+		"session_id": id,
+		"ts_count":   tsCount,
+		"stage":      "finalizing",
+		"message":    fmt.Sprintf("已重新提交合并（检测到 %d 个分片）", tsCount),
+	})
+}
+
+// quickAddLiveRoom auto-detects the platform from rawURL, normalizes the URL/room ID,
+// and creates or re-enables the live room for userID. Shared by Shortcuts and Telegram bot.
+func (s *Server) quickAddLiveRoom(ctx context.Context, userID, rawInput, platformHint string, monitorEnabled, autoRecord bool) (roomID, platformCode, cleanURL string, created bool, errMsg string) {
+	platformCode = strings.ToLower(strings.TrimSpace(platformHint))
+	cleanURL = normalizeLiveRoomInput(platformCode, rawInput)
+	if cleanURL == "" {
+		return "", "", "", false, "请提供有效的直播间链接"
+	}
+	parsedURL, err := security.ValidateExternalURL(ctx, cleanURL, s.Cfg.AllowPrivateNetworkURLs)
+	if err != nil {
+		return "", "", "", false, "直播间链接未通过安全校验：" + err.Error()
+	}
+	host := strings.TrimRight(strings.ToLower(parsedURL.Hostname()), ".")
+	if platformCode == "" {
+		rows, qErr := s.DB.Pool.Query(ctx, `SELECT code, enabled, domains FROM platforms WHERE category IN ('live', 'multi') AND code <> 'generic'`)
+		if qErr == nil {
+			for rows.Next() {
+				var c string
+				var en bool
+				var doms []string
+				if rows.Scan(&c, &en, &doms) == nil && hostMatchesDomains(host, doms) {
+					if !en {
+						rows.Close()
+						return "", c, cleanURL, false, "平台 " + c + " 已被管理员禁用"
+					}
+					platformCode = c
+					break
+				}
+			}
+			rows.Close()
+		}
+	}
+	if platformCode == "" {
+		return "", "", "", false, "无法从链接自动识别支持的直播平台"
+	}
+	cleanURL = normalizeLiveRoomInput(platformCode, cleanURL)
+	if p2, pErr := url.Parse(cleanURL); pErr == nil {
+		parsedURL = p2
+	}
+	roomID = extractLiveRoomID(platformCode, parsedURL)
+	if roomID == "" {
+		return "", platformCode, cleanURL, false, "无法从链接提取房间号"
+	}
+	roomID = truncateRunes(roomID, 128)
+
+	var existingID string
+	if err := s.DB.Pool.QueryRow(ctx, `
+		SELECT id::text FROM live_rooms WHERE user_id = $1::uuid AND platform_code = $2 AND room_id = $3
+	`, userID, platformCode, roomID).Scan(&existingID); err == nil {
+		_, _ = s.DB.Pool.Exec(ctx, `
+			UPDATE live_rooms
+			SET monitor_enabled = $2, auto_record = $3, next_check_at = NOW(), updated_at = NOW()
+			WHERE id = $1::uuid
+		`, existingID, monitorEnabled, autoRecord)
+		return roomID, platformCode, cleanURL, false, ""
+	}
+
+	rulesJSON, _ := json.Marshal(sanitizeRecordRules(map[string]any{}))
+	if _, err := s.DB.Pool.Exec(ctx, `
+		INSERT INTO live_rooms (user_id, platform_code, room_id, room_url, monitor_enabled, auto_record, check_interval_seconds, record_rules, next_check_at)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6, 60, $7::jsonb, NOW())
+	`, userID, platformCode, roomID, cleanURL, monitorEnabled, autoRecord, string(rulesJSON)); err != nil {
+		return "", platformCode, cleanURL, false, "保存直播间失败"
+	}
+	return roomID, platformCode, cleanURL, true, ""
+}
+
+// ShortcutAddLiveRoom handles POST /api/v1/shortcuts/add-room for iOS Shortcuts
+// and automation scripts: auto-detects the live platform from any shared room URL
+// and enables monitoring + auto-recording in one step.
+func (s *Server) ShortcutAddLiveRoom(w http.ResponseWriter, r *http.Request) {
+	uid := middleware.UserIDFromContext(r.Context())
+	var req struct {
+		URL            string `json:"url"`
+		PlatformCode   string `json:"platform_code"`
+		MonitorEnabled *bool  `json:"monitor_enabled"`
+		AutoRecord     *bool  `json:"auto_record"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&req); err != nil {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid json payload")
+		return
+	}
+	mon := true
+	if req.MonitorEnabled != nil {
+		mon = *req.MonitorEnabled
+	}
+	autoRec := true
+	if req.AutoRecord != nil {
+		autoRec = *req.AutoRecord
+	}
+	roomID, plat, cleanURL, created, errMsg := s.quickAddLiveRoom(r.Context(), uid, req.URL, req.PlatformCode, mon, autoRec)
+	if errMsg != "" {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, errMsg)
+		return
+	}
+	platName := notify.PlatformDisplayName(plat)
+	var summary string
+	switch {
+	case !mon:
+		if created {
+			summary = fmt.Sprintf("已添加 %s 直播间（%s，暂未开启监控）", platName, roomID)
+		} else {
+			summary = fmt.Sprintf("已更新 %s 直播间（%s，暂未开启监控）", platName, roomID)
+		}
+	case created && autoRec:
+		summary = fmt.Sprintf("已添加 %s 直播间（%s）并开启自动录制", platName, roomID)
+	case created:
+		summary = fmt.Sprintf("已添加 %s 直播间（%s）并开启监控", platName, roomID)
+	case autoRec:
+		summary = fmt.Sprintf("已启用 %s 直播间（%s）监控与自动录制", platName, roomID)
+	default:
+		summary = fmt.Sprintf("已启用 %s 直播间（%s）监控", platName, roomID)
+	}
+	response.OK(w, map[string]any{
+		"created":         created,
+		"platform_code":   plat,
+		"platform_name":   notify.PlatformDisplayName(plat),
+		"room_id":         roomID,
+		"room_url":        cleanURL,
+		"monitor_enabled": mon,
+		"auto_record":     autoRec,
+		"summary_text":    summary,
+	})
 }
 
 // ClearFinishedRecordings deletes all non-active recording session history rows without touching saved media files on disk.

@@ -10,6 +10,7 @@ from adapters.platforms.image.pixiv import PixivImageAdapter
 from adapters.platforms.live.bilibili import BilibiliLiveAdapter
 from adapters.platforms.live.douyin import DouyinLiveAdapter
 from adapters.platforms.live.douyu import DouyuLiveAdapter
+from adapters.platforms.live.huya import HuyaLiveAdapter
 from adapters.platforms.live.huajiao import HuajiaoLiveAdapter
 from adapters.platforms.live.inke import InkeLiveAdapter
 from adapters.platforms.live.jiuxiu import JiuxiuLiveAdapter
@@ -77,6 +78,7 @@ class PlatformRegistry:
             KuaishouLiveAdapter(self.ytdlp, self.gallerydl),
             YYLiveAdapter(self.ytdlp, self.gallerydl),
             DouyuLiveAdapter(self.ytdlp, self.gallerydl),
+            HuyaLiveAdapter(self.ytdlp, self.gallerydl),
             NeteaseCCLiveAdapter(self.ytdlp, self.gallerydl),
             LongzhuLiveAdapter(self.ytdlp, self.gallerydl),
             SoopLiveAdapter(self.ytdlp, self.gallerydl),

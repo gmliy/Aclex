@@ -27,15 +27,15 @@ load_env() {
   fi
 }
 
-# Map legacy 9-container service names to the consolidated 7-container services
-# so existing muscle memory (e.g. `aclex logs media-worker`) keeps working.
+# Map legacy service names (scheduler/web/media-worker) to the consolidated 5-container stack
+# so existing muscle memory (e.g. `aclex logs web`) keeps working.
 resolve_service_args() {
   RESOLVED_SERVICES=()
   local arg
   for arg in "$@"; do
     case "$arg" in
-      scheduler)
-        echo -e "${YELLOW}[INFO] scheduler 已合并进 api 容器，自动定位到 api。${NC}" >&2
+      scheduler|web)
+        echo -e "${YELLOW}[INFO] ${arg} 已合并进 api 容器，自动定位到 api。${NC}" >&2
         RESOLVED_SERVICES+=("api")
         ;;
       media-worker)
@@ -59,7 +59,7 @@ Aclex 管理命令 (aclex)
   aclex info                查看访问地址、管理员账号与快捷指令接口信息
   aclex version             查看当前程序版本、运行中 API 版本与镜像标签
   aclex doctor              一键自检（容器、权限、磁盘、健康接口、Nginx、OpenList 网络）
-  aclex logs [service]      实时查看服务日志（默认全部；可选 api/web/parser/recorder/postgres/redis）
+  aclex logs [service]      实时查看服务日志（默认全部；可选 api/parser/recorder/postgres/redis）
   aclex start               启动所有服务（自动清理旧版孤儿容器）
   aclex stop                停止所有服务
   aclex restart [service]   重启全部或指定服务
@@ -82,7 +82,6 @@ cmd_info() {
   if [[ -n "${CORS_ALLOWED_ORIGINS:-}" ]]; then
     domain="$(echo "$CORS_ALLOWED_ORIGINS" | tr ',' '\n' | grep -E '^https?://' | grep -v 'localhost' | grep -v '127\.0\.0\.1' | head -n 1 || true)"
   fi
-  local web_port="${WEB_PORT:-3000}"
   local api_port="${API_PORT:-8080}"
 
   echo -e "${BOLD}${CYAN}================ Aclex 服务信息 ================${NC}"
@@ -91,8 +90,7 @@ cmd_info() {
     echo -e "Web 控制台    : ${GREEN}${domain}${NC}"
     echo -e "快捷指令 API  : ${GREEN}${domain}/api/v1/parser/auto${NC}"
   else
-    echo -e "Web 控制台    : ${GREEN}http://127.0.0.1:${web_port}${NC}"
-    echo -e "API 地址      : ${GREEN}http://127.0.0.1:${api_port}${NC}"
+    echo -e "Web / API     : ${GREEN}http://127.0.0.1:${api_port}${NC}"
   fi
   echo -e "管理员邮箱    : ${ADMIN_EMAIL:-admin@aclex.local}"
   echo -e "管理员用户名  : ${ADMIN_USERNAME:-admin}"
@@ -127,7 +125,6 @@ except Exception:
 
   echo -e "${BOLD}${CYAN}Aclex 版本信息${NC}"
   echo -e "  运行中 API 版本 : ${GREEN}${live_ver}${NC}"
-  echo -e "  配置 APP_VERSION: ${APP_VERSION:-0.3.0}"
   echo -e "  镜像标签 TAG    : ${ACLEX_TAG:-latest}"
   echo -e "  Git 分支 / 提交 : ${git_branch} (${git_commit})"
   echo -e "  安装目录        : ${ACLEX_DIR}"
@@ -202,7 +199,6 @@ cmd_doctor() {
   load_env
   local issues=0
   local api_port="${API_PORT:-8080}"
-  local web_port="${WEB_PORT:-3000}"
 
   pass() { echo -e "  ${GREEN}✔${NC} $*"; }
   warn_item() { echo -e "  ${YELLOW}▲${NC} $*"; issues=$((issues + 1)); }
@@ -272,12 +268,12 @@ cmd_doctor() {
   fi
 
   local orphans
-  orphans="$(docker ps -a --filter 'label=com.docker.compose.project=aclex' --format '{{.Names}}' 2>/dev/null | grep -E 'aclex-(scheduler|media-worker)-' || true)"
+  orphans="$(docker ps -a --filter 'label=com.docker.compose.project=aclex' --format '{{.Names}}' 2>/dev/null | grep -E 'aclex-(scheduler|media-worker|web)-' || true)"
   if [[ -n "$orphans" ]]; then
     warn_item "检测到旧版已合并的遗留容器 (${orphans//$'\n'/, })，执行 aclex start 可自动清理"
   fi
 
-  # 5. API & Web health
+  # 5. API & Web health (unified on API_PORT)
   local health_resp
   health_resp="$(curl -fsS --max-time 4 "http://127.0.0.1:${api_port}/api/v1/system/health" 2>/dev/null || true)"
   if [[ -n "$health_resp" ]] && grep -q '"status":"healthy"' <<< "$health_resp"; then
@@ -286,10 +282,10 @@ cmd_doctor() {
     fail_item "本机 API 健康检查失败 (127.0.0.1:${api_port})"
   fi
 
-  if curl -fsSI --max-time 4 "http://127.0.0.1:${web_port}/" >/dev/null 2>&1; then
-    pass "本机 Web 控制台响应正常 (127.0.0.1:${web_port})"
+  if curl -fsSI --max-time 4 "http://127.0.0.1:${api_port}/" >/dev/null 2>&1; then
+    pass "本机 Web 控制台响应正常 (127.0.0.1:${api_port})"
   else
-    fail_item "本机 Web 控制台无响应 (127.0.0.1:${web_port})"
+    fail_item "本机 Web 控制台无响应 (127.0.0.1:${api_port})"
   fi
 
   # 6. Optional Nginx check

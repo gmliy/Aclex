@@ -29,14 +29,6 @@ def _load_media_worker_main(monkeypatch):
     return mw_main
 
 
-def _load_downloader_main():
-    dl_spec = importlib.util.spec_from_file_location("dl_main", ROOT / "services" / "downloader" / "app" / "main.py")
-    dl_main = importlib.util.module_from_spec(dl_spec)
-    assert dl_spec and dl_spec.loader
-    dl_spec.loader.exec_module(dl_main)
-    return dl_main
-
-
 def test_ssrf_blocks_private_and_metadata_addresses():
     blocked_urls = [
         "http://127.0.0.1:8080/internal",
@@ -390,36 +382,6 @@ def test_media_worker_finalize_download_reuses_cover_without_overwrite_and_requi
         mw_main._http_client.close()
 
 
-def test_downloader_no_playlist_and_ssrf_edge_cases(tmp_path: Path):
-    dl_main = _load_downloader_main()
-    try:
-        default_args = dl_main.build_ytdlp_args("https://example.com/watch?v=1&list=PL123", tmp_path, {})
-        assert "--no-playlist" in default_args
-
-        playlist_args = dl_main.build_ytdlp_args("https://example.com/watch?v=1&list=PL123", tmp_path, {"playlist": True})
-        assert "--no-playlist" not in playlist_args
-
-        gdl_bad = dl_main.build_gallerydl_args("https://example.com/gallery/1", tmp_path, {"max_items": "not-a-number"})
-        assert "--range" not in gdl_bad
-        gdl_ok = dl_main.build_gallerydl_args("https://example.com/gallery/1", tmp_path, {"max_items": "25"})
-        assert "--range" in gdl_ok and "1-25" in gdl_ok
-
-        for bad_url in (
-            "http://localhost./admin",
-            "http://metadata.google.internal./computeMetadata/v1/",
-            "http://example.com:99999/video",
-            "http://example.com:abc/video",
-            "http://example.com:0/video",
-            "http://user:pass@example.com/video",
-        ):
-            with pytest.raises(dl_main.SSRFError):
-                dl_main.validate_external_url(bad_url, allow_private=False)
-            with pytest.raises(SSRFError):
-                validate_external_url(bad_url, allow_private=False)
-    finally:
-        dl_main._http_client.close()
-
-
 def test_media_worker_v119_cancel_race_and_gallery_video_classification(tmp_path: Path, monkeypatch):
     mw_main = _load_media_worker_main(monkeypatch)
     try:
@@ -496,22 +458,6 @@ def test_media_worker_v119_cancel_race_and_gallery_video_classification(tmp_path
         mw_main._http_client.close()
 
 
-def test_downloader_infer_primary_title_skips_cover_and_subtitles(tmp_path: Path):
-    dl_main = _load_downloader_main()
-    try:
-        sub = tmp_path / "00_subtitle.en.vtt"
-        cov = tmp_path / "01_cover.jpg"
-        vid = tmp_path / "actual_video_title.mp4"
-        sub.write_bytes(b"WEBVTT\n" * 5)
-        cov.write_bytes(b"jpeg" * 20)
-        vid.write_bytes(b"mp4data" * 100)
-
-        title = dl_main._infer_primary_title([str(sub), str(cov), str(vid)], "video")
-        assert title == "actual_video_title"
-    finally:
-        dl_main._http_client.close()
-
-
 def test_v1210_non_finite_metadata_and_gallerydl_coercion(tmp_path: Path, monkeypatch):
     from engines.gallerydl.engine import GalleryDlEngine
     from engines.ytdlp.engine import _to_int
@@ -555,17 +501,6 @@ def test_v132_ssrf_blocks_local_mdns_and_ipv6_zone():
         validate_external_url("http://[fe80::1%25eth0]/")
 
 
-def test_v133_downloader_ssrf_parity_and_ipv6_redaction():
-    dl_mod = _load_downloader_main()
-    with pytest.raises(dl_mod.SSRFError):
-        dl_mod.validate_external_url("http://nas.local/video.mp4")
-    with pytest.raises(dl_mod.SSRFError):
-        dl_mod.validate_external_url("http://[fe80::1%25eth0]/video.mp4")
-    redacted = dl_mod.redact_text("failed https://[2001:db8::1]:8443/v?token=abc123&ok=1")
-    assert "[2001:db8::1]:8443" in redacted
-    assert "abc123" not in redacted
-
-
 def test_v134_parser_redact_url_preserves_ipv6_brackets():
     out = redact_url("https://user:pass@[2001:db8::1]:8443/watch?token=secret&id=42")
     assert "[2001:db8::1]:8443" in out
@@ -582,13 +517,7 @@ def test_v140_platform_registry_matches_fqdn_trailing_dot() -> None:
 
 
 def test_v142_progress_clamp_and_ensure_within_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dl_main = _load_downloader_main()
     mw_main = _load_media_worker_main(monkeypatch)
-
-    metrics = dl_main._parse_progress_metrics("[download] 105.5% of 10.00MiB at 1.00MiB/s ETA 102:03:04")
-    assert metrics is not None
-    assert metrics["progress"] == 100.0
-    assert metrics["eta_seconds"] == 102 * 3600 + 3 * 60 + 4
 
     with pytest.raises(ValueError):
         mw_main._ensure_within_dir(tmp_path, tmp_path)
@@ -2061,15 +1990,6 @@ def test_p2_redaction_fragment_and_signed_params(monkeypatch):
     assert "hunter2" not in redact_text("Authorization: Bearer hunter2")
     assert "sess=xyz" not in redact_text("Cookie: sess=xyz")
 
-    dl = _load_downloader_main()
-    try:
-        dl_out = dl.redact_text("fail https://8.8.8.8/v?sign=abc&id=1#token=zzz")
-        assert "abc" not in dl_out and "zzz" not in dl_out and "id=1" in dl_out
-        with pytest.raises(dl.SSRFError):
-            dl.validate_external_url("https://8.8.8.8:8080/v")
-    finally:
-        dl._http_client.close()
-
     mw = _load_media_worker_main(monkeypatch)
     mw_out = mw._redact_text("fail https://8.8.8.8/v?hdnea=abc&id=1#token=zzz")
     assert "abc" not in mw_out and "zzz" not in mw_out
@@ -2091,15 +2011,6 @@ def test_p2_raw_cookie_converted_to_netscape(tmp_path: Path):
     assert ".www.example.com\t" in converted2
     netscape = ".bilibili.com\tTRUE\t/\tTRUE\t0\tSESSDATA\tabc\n"
     assert convert_cookie_payload_to_netscape(netscape, "bilibili") == netscape
-
-    dl = _load_downloader_main()
-    try:
-        dl_converted = dl.convert_cookie_payload_to_netscape(
-            "sessionid=abc", "instagram", "https://www.instagram.com/p/1"
-        )
-        assert ".instagram.com\t" in dl_converted and "sessionid" in dl_converted
-    finally:
-        dl._http_client.close()
 
     # Health check must not claim an unverified cookie is valid.
     raw_file = tmp_path / "cookie.txt"
@@ -2150,32 +2061,6 @@ def test_p2_media_worker_reserve_and_landing_failure(tmp_path: Path, monkeypatch
     )
     assert patched and patched[-1]["status"] == "failed"
     assert dl_dir.exists() and vid.exists()
-
-
-def test_p2_downloader_dead_letter_and_duplicate_guard():
-    dl = _load_downloader_main()
-    try:
-        calls = []
-
-        class _FakeRedis:
-            def lpush(self, q, raw):
-                calls.append(("lpush", q, raw))
-
-            def ltrim(self, q, a, b):
-                calls.append(("ltrim", q, a, b))
-
-        dl._dead_letter(_FakeRedis(), "{bad json")
-        assert calls[0][1] == "aclex:queue:download:dead"
-        assert calls[1][0] == "ltrim"
-
-        dl._inflight_tasks.add("task-1")
-        try:
-            # Duplicate delivery returns immediately without touching Redis.
-            dl.process_download({"task_id": "task-1"}, None)
-        finally:
-            dl._inflight_tasks.discard("task-1")
-    finally:
-        dl._http_client.close()
 
 
 def test_p2_kuaishou_cache_bounded_per_user_and_lock_deadline():
@@ -3412,14 +3297,18 @@ def test_extract_recording_snapshots_batches_large_ai_pool(tmp_path: Path, monke
     ai_spec.loader.exec_module(ai_picker_mod)
 
     calls = []
+    tiebreak_calls = []
 
-    def _fake_pick(sheet_path, total, count, ai_config, timeout=45.0):
+    def _fake_pick_detailed(sheet_path, total, count, ai_config, timeout=45.0, cover_tiebreak=False):
         assert total <= 16
         assert sheet_path.is_file()
+        if cover_tiebreak:
+            tiebreak_calls.append((total, count))
+            return {"picked": [1], "refused": False, "model": "m", "error": None}
         calls.append((total, count))
-        return list(range(1, min(count, total) + 1))
+        return {"picked": list(range(1, min(count, total) + 1)), "refused": False, "model": "m", "error": None}
 
-    monkeypatch.setattr(ai_picker_mod, "pick_snapshots_with_ai", _fake_pick)
+    monkeypatch.setattr(ai_picker_mod, "pick_snapshots_with_ai_detailed", _fake_pick_detailed)
     monkeypatch.setitem(sys.modules, "app.ai_picker", ai_picker_mod)
 
     snaps = ffmpeg_ops.extract_recording_snapshots(
@@ -3434,6 +3323,7 @@ def test_extract_recording_snapshots_batches_large_ai_pool(tmp_path: Path, monke
     assert len(snaps) == 12
     assert len(calls) >= 2
     assert sum(c for _, c in calls) == 12
+    assert len(tiebreak_calls) == 1
     assert sum(1 for s in snaps if s["is_best"]) == 1
 
 
@@ -3516,6 +3406,89 @@ def test_is_live_room_recording_validates_uuid_and_fails_open(monkeypatch):
 
     monkeypatch.setattr(parser_main._http_client, "get", _boom)
     assert parser_main._is_live_room_recording("11111111-1111-1111-1111-111111111111") is False
+
+
+def test_v160_ai_picker_thinking_refusal_and_fallback(tmp_path: Path, monkeypatch):
+    ai_spec = importlib.util.spec_from_file_location("ai_picker_v160", ROOT / "services" / "media-worker" / "app" / "ai_picker.py")
+    ai_picker = importlib.util.module_from_spec(ai_spec)
+    assert ai_spec and ai_spec.loader
+    ai_spec.loader.exec_module(ai_picker)
+
+    assert ai_picker._should_disable_thinking("https://integrate.api.nvidia.com/v1", "qwen/qwen4-35b-a3b") is True
+    assert ai_picker._should_disable_thinking("https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flash") is True
+    assert ai_picker._should_disable_thinking("https://integrate.api.nvidia.com/v1", "google/gemma-3-12b-it") is False
+    assert ai_picker._is_gemini_openai_compat("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash") is True
+    assert ai_picker._looks_like_safety_refusal("I cannot fulfill this request due to explicit adult content.") is True
+    assert ai_picker._looks_like_safety_refusal('{"selected": [1, 3]}') is False
+
+    sheet = tmp_path / "sheet.jpg"
+    sheet.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 64)
+    calls = []
+
+    def _fake_call(b64_img, prompt, total, count, api_base, api_key, model, timeout):
+        calls.append(model)
+        if model == "primary-model":
+            return {"picked": None, "refused": True, "model": model}
+        return {"picked": [2, 5], "refused": False, "model": model}
+
+    monkeypatch.setattr(ai_picker, "_call_single_vision_model", _fake_call)
+    res = ai_picker.pick_snapshots_with_ai_detailed(
+        sheet,
+        total=8,
+        count=2,
+        ai_config={
+            "enabled": True,
+            "api_base": "https://example.com/v1",
+            "api_key": "k1",
+            "model": "primary-model",
+            "fallback_api_base": "https://fallback.example.com/v1",
+            "fallback_api_key": "k2",
+            "fallback_model": "fallback-model",
+        },
+    )
+    assert calls == ["primary-model", "fallback-model"]
+    assert res["picked"] == [2, 5]
+    assert res["refused"] is False
+
+
+def test_v160_huya_adapter_and_kuaishou_cookie_pool_status(tmp_path: Path):
+    from adapters.platforms.live.huya.adapter import (
+        HuyaLiveAdapter,
+        _build_huya_anticode,
+        _extract_huya_room_id,
+        _select_huya_stream_url,
+    )
+    from adapters.platforms.live.kuaishou import adapter as ks_mod
+
+    reg = PlatformRegistry()
+    resolved = reg.resolve("https://www.huya.com/660000", media_kind="live")
+    assert isinstance(resolved, HuyaLiveAdapter)
+    assert _extract_huya_room_id("https://www.huya.com/660000") == "660000"
+    assert _extract_huya_room_id("https://m.huya.com/uzi") == "uzi"
+
+    anti = _build_huya_anticode("stream123", "fm=SFdYX2Zvbw==&ctype=huya_live&fs=bgct", 123456)
+    assert "wsSecret=" in anti and "wsTime=" in anti and "ctype=huya_live" in anti
+    stream = _select_huya_stream_url(
+        [
+            {
+                "sStreamName": "stream123",
+                "sFlvUrl": "http://tx.flv.huya.com/src",
+                "sFlvUrlSuffix": "flv",
+                "sFlvAntiCode": "fm=SFdYX2Zvbw==&ctype=huya_live",
+            }
+        ],
+        123456,
+    )
+    assert stream and stream.startswith("https://tx.flv.huya.com/src/stream123.flv?")
+
+    c1 = tmp_path / "c1.txt"
+    c1.write_text(".live.kuaishou.com\tTRUE\t/\tTRUE\t0\tkuaishou.live.web_st\tabc123\n")
+    pool = ks_mod.get_cookie_pool_status([("acc1", str(c1))])
+    assert pool["total"] == 1
+    assert pool["active"] == 1
+    assert pool["accounts"][0]["label"] == "acc1"
+    assert pool["accounts"][0]["status"] == "active"
+
 
 
 

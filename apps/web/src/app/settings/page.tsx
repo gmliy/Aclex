@@ -61,7 +61,10 @@ interface UserSettings {
   auto_download_cover: boolean;
   storage_backend: string;
   storage_delete_local?: boolean;
+  storage_path_template?: string;
+  auto_clean_synced_days?: number;
   webhook_url?: string | null;
+  webhook_format?: string;
   recording_segment_minutes?: number;
   recording_split_minutes?: number;
   max_recording_minutes?: number;
@@ -73,6 +76,10 @@ interface UserSettings {
   ai_snapshot_api_key?: string;
   ai_snapshot_has_api_key?: boolean;
   ai_snapshot_configured?: boolean;
+  ai_snapshot_fallback_api_base?: string;
+  ai_snapshot_fallback_model?: string;
+  ai_snapshot_fallback_api_key?: string;
+  ai_snapshot_fallback_has_api_key?: boolean;
   parser_concurrency?: number;
   media_worker_concurrency?: number;
   s3_endpoint?: string;
@@ -109,6 +116,16 @@ interface UserSettings {
   telegram_thread_id?: string;
   telegram_api_base?: string;
   telegram_silent?: boolean;
+  tg_send_cover_photo?: boolean;
+  tg_bot_interactive_enabled?: boolean;
+  notify_quiet_enabled?: boolean;
+  notify_quiet_start?: string;
+  notify_quiet_end?: string;
+  bark_enabled?: boolean;
+  bark_server_url?: string;
+  bark_device_key?: string;
+  bark_has_device_key?: boolean;
+  bark_configured?: boolean;
   tg_notify_task_failed?: boolean;
   tg_notify_upload_completed?: boolean;
   tg_notify_recording_started?: boolean;
@@ -156,7 +173,10 @@ export default function SettingsPage() {
     auto_download_cover: true,
     storage_backend: "local",
     storage_delete_local: false,
+    storage_path_template: "",
+    auto_clean_synced_days: 0,
     webhook_url: "",
+    webhook_format: "generic",
     ai_snapshot_enabled: false,
     ai_snapshot_api_base: "https://integrate.api.nvidia.com/v1",
     ai_snapshot_model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
@@ -164,6 +184,10 @@ export default function SettingsPage() {
     ai_snapshot_api_key: "",
     ai_snapshot_has_api_key: false,
     ai_snapshot_configured: false,
+    ai_snapshot_fallback_api_base: "",
+    ai_snapshot_fallback_model: "",
+    ai_snapshot_fallback_api_key: "",
+    ai_snapshot_fallback_has_api_key: false,
     s3_endpoint: "",
     s3_region: "",
     s3_bucket: "",
@@ -198,6 +222,16 @@ export default function SettingsPage() {
     telegram_thread_id: "",
     telegram_api_base: "",
     telegram_silent: false,
+    tg_send_cover_photo: true,
+    tg_bot_interactive_enabled: false,
+    notify_quiet_enabled: false,
+    notify_quiet_start: "23:00",
+    notify_quiet_end: "08:00",
+    bark_enabled: false,
+    bark_server_url: "https://api.day.app",
+    bark_device_key: "",
+    bark_has_device_key: false,
+    bark_configured: false,
     tg_notify_task_failed: true,
     tg_notify_upload_completed: true,
     tg_notify_recording_started: false,
@@ -219,6 +253,11 @@ export default function SettingsPage() {
   const [testingTelegram, setTestingTelegram] = useState(false);
   const [sendingSummary, setSendingSummary] = useState(false);
   const [tgActionResult, setTgActionResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testingBark, setTestingBark] = useState(false);
+  const [barkTestResult, setBarkTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testingWebhook, setTestingWebhook] = useState(false);
+  const [webhookTestResult, setWebhookTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [autoCleanDaysInput, setAutoCleanDaysInput] = useState("0");
   const [showTgToken, setShowTgToken] = useState(false);
   const [testingAISnapshot, setTestingAISnapshot] = useState(false);
   const [aiSnapshotTestResult, setAISnapshotTestResult] = useState<{ ok: boolean; text: string } | null>(null);
@@ -259,7 +298,10 @@ export default function SettingsPage() {
     setSettings({
       ...data,
       storage_delete_local: Boolean(data.storage_delete_local),
+      storage_path_template: data.storage_path_template ?? "",
+      auto_clean_synced_days: data.auto_clean_synced_days ?? 0,
       webhook_url: data.webhook_url ?? "",
+      webhook_format: data.webhook_format || "generic",
       ai_snapshot_enabled: Boolean(data.ai_snapshot_enabled),
       ai_snapshot_api_base: data.ai_snapshot_api_base || "https://integrate.api.nvidia.com/v1",
       ai_snapshot_model: data.ai_snapshot_model || "nvidia/nemotron-3.5-super-vl-120b-a12b",
@@ -267,6 +309,10 @@ export default function SettingsPage() {
       ai_snapshot_api_key: "",
       ai_snapshot_has_api_key: Boolean(data.ai_snapshot_has_api_key),
       ai_snapshot_configured: Boolean(data.ai_snapshot_configured),
+      ai_snapshot_fallback_api_base: data.ai_snapshot_fallback_api_base ?? "",
+      ai_snapshot_fallback_model: data.ai_snapshot_fallback_model ?? "",
+      ai_snapshot_fallback_api_key: "",
+      ai_snapshot_fallback_has_api_key: Boolean(data.ai_snapshot_fallback_has_api_key),
       s3_endpoint: data.s3_endpoint ?? "",
       s3_region: data.s3_region ?? "",
       s3_bucket: data.s3_bucket ?? "",
@@ -301,6 +347,16 @@ export default function SettingsPage() {
       telegram_thread_id: data.telegram_thread_id ?? "",
       telegram_api_base: data.telegram_api_base ?? "",
       telegram_silent: Boolean(data.telegram_silent),
+      tg_send_cover_photo: data.tg_send_cover_photo ?? true,
+      tg_bot_interactive_enabled: Boolean(data.tg_bot_interactive_enabled),
+      notify_quiet_enabled: Boolean(data.notify_quiet_enabled),
+      notify_quiet_start: data.notify_quiet_start || "23:00",
+      notify_quiet_end: data.notify_quiet_end || "08:00",
+      bark_enabled: Boolean(data.bark_enabled),
+      bark_server_url: data.bark_server_url || "https://api.day.app",
+      bark_device_key: "",
+      bark_has_device_key: Boolean(data.bark_has_device_key),
+      bark_configured: Boolean(data.bark_configured),
       tg_notify_task_failed: data.tg_notify_task_failed ?? true,
       tg_notify_upload_completed: data.tg_notify_upload_completed ?? true,
       tg_notify_recording_started: data.tg_notify_recording_started ?? false,
@@ -327,6 +383,7 @@ export default function SettingsPage() {
     setDiskGbInput(String(data.tg_disk_alert_threshold_gb ?? 5));
     setDiskPctInput(String(data.tg_disk_alert_threshold_pct ?? 90));
     setCookieHoursInput(String(data.tg_cookie_check_interval_hours ?? 8));
+    setAutoCleanDaysInput(String(data.auto_clean_synced_days ?? 0));
   };
 
   const load = useCallback(async () => {
@@ -374,11 +431,14 @@ export default function SettingsPage() {
     const parsedDiskGb = Math.min(10000, Math.max(0, parseInt(diskGbInput, 10) || 0));
     const parsedDiskPct = Math.min(99, Math.max(0, parseInt(diskPctInput, 10) || 0));
     const parsedCookieHours = Math.min(168, Math.max(0, parseInt(cookieHoursInput, 10) || 0));
+    const parsedAutoCleanDays = Math.min(3650, Math.max(0, parseInt(autoCleanDaysInput, 10) || 0));
     const webhookTrimmed = (settings.webhook_url || "").trim();
     const payload = {
       ...settings,
       auto_download_subtitles: false,
       storage_delete_local: Boolean(settings.storage_delete_local),
+      storage_path_template: (settings.storage_path_template || "").trim(),
+      auto_clean_synced_days: parsedAutoCleanDays,
       max_concurrent_downloads: settings.max_concurrent_downloads || 3,
       max_concurrent_recordings: parsedRecordings,
       parser_concurrency: parsedParserConc,
@@ -392,7 +452,11 @@ export default function SettingsPage() {
       ai_snapshot_model: (settings.ai_snapshot_model || "").trim(),
       ai_snapshot_prompt: (settings.ai_snapshot_prompt || "").trim(),
       ai_snapshot_api_key: (settings.ai_snapshot_api_key || "").trim(),
+      ai_snapshot_fallback_api_base: (settings.ai_snapshot_fallback_api_base || "").trim(),
+      ai_snapshot_fallback_model: (settings.ai_snapshot_fallback_model || "").trim(),
+      ai_snapshot_fallback_api_key: (settings.ai_snapshot_fallback_api_key || "").trim(),
       webhook_url: webhookTrimmed ? webhookTrimmed : null,
+      webhook_format: (settings.webhook_format || "generic").trim(),
       s3_endpoint: (settings.s3_endpoint || "").trim(),
       s3_region: (settings.s3_region || "").trim(),
       s3_bucket: (settings.s3_bucket || "").trim(),
@@ -419,6 +483,14 @@ export default function SettingsPage() {
       telegram_thread_id: (settings.telegram_thread_id || "").trim(),
       telegram_api_base: (settings.telegram_api_base || "").trim(),
       telegram_silent: Boolean(settings.telegram_silent),
+      tg_send_cover_photo: settings.tg_send_cover_photo ?? true,
+      tg_bot_interactive_enabled: Boolean(settings.tg_bot_interactive_enabled),
+      notify_quiet_enabled: Boolean(settings.notify_quiet_enabled),
+      notify_quiet_start: (settings.notify_quiet_start || "23:00").trim(),
+      notify_quiet_end: (settings.notify_quiet_end || "08:00").trim(),
+      bark_enabled: Boolean(settings.bark_enabled),
+      bark_server_url: (settings.bark_server_url || "").trim(),
+      bark_device_key: (settings.bark_device_key || "").trim(),
       tg_notify_task_failed: Boolean(settings.tg_notify_task_failed),
       tg_notify_upload_completed: Boolean(settings.tg_notify_upload_completed),
       tg_notify_recording_started: Boolean(settings.tg_notify_recording_started),
@@ -566,6 +638,54 @@ export default function SettingsPage() {
       toast.error(msg);
     } finally {
       setSendingSummary(false);
+    }
+  };
+
+  const testBark = async () => {
+    if (testingBark) return;
+    setTestingBark(true);
+    setBarkTestResult(null);
+    try {
+      const res = await apiFetch<{ message?: string }>("/api/v1/notifications/bark/test", {
+        method: "POST",
+        body: JSON.stringify({
+          bark_server_url: (settings.bark_server_url || "").trim(),
+          bark_device_key: (settings.bark_device_key || "").trim(),
+        }),
+      });
+      const msg = res.data?.message || t("Bark 测试推送已发送，请查收。", "Bark test sent.");
+      setBarkTestResult({ ok: true, text: msg });
+      toast.success(msg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("Bark 测试推送失败", "Bark test failed");
+      setBarkTestResult({ ok: false, text: msg });
+      toast.error(msg);
+    } finally {
+      setTestingBark(false);
+    }
+  };
+
+  const testWebhook = async () => {
+    if (testingWebhook) return;
+    setTestingWebhook(true);
+    setWebhookTestResult(null);
+    try {
+      const res = await apiFetch<{ message?: string }>("/api/v1/notifications/webhook/test", {
+        method: "POST",
+        body: JSON.stringify({
+          webhook_url: (settings.webhook_url || "").trim(),
+          webhook_format: (settings.webhook_format || "generic").trim(),
+        }),
+      });
+      const msg = res.data?.message || t("Webhook 测试消息已发送。", "Webhook test sent.");
+      setWebhookTestResult({ ok: true, text: msg });
+      toast.success(msg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t("Webhook 测试失败", "Webhook test failed");
+      setWebhookTestResult({ ok: false, text: msg });
+      toast.error(msg);
+    } finally {
+      setTestingWebhook(false);
     }
   };
 
@@ -884,6 +1004,43 @@ export default function SettingsPage() {
                             {t("上传校验成功后自动清理本地，R2/S3 仍支持在线播放。", "Frees server space; R2/S3 stays streamable.")}
                           </p>
                         </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+                        <div>
+                          <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="storage-path-template">
+                            {t("云端归档子目录规则", "Remote Archive Subfolder Rule")}
+                          </label>
+                          <Select
+                            id="storage-path-template"
+                            value={settings.storage_path_template || ""}
+                            onChange={(e) => setSettings({ ...settings, storage_path_template: e.target.value })}
+                          >
+                            <option value="">{t("不分子目录（直接放入默认目录）", "Flat (default folder)")}</option>
+                            <option value="{platform}/{streamer}">{t("按 平台 / 主播名 自动分类", "By {platform}/{streamer}")}</option>
+                            <option value="{streamer}">{t("按 主播名 自动分类", "By {streamer}")}</option>
+                            <option value="{platform}">{t("按 平台 自动分类", "By {platform}")}</option>
+                          </Select>
+                          <p className="text-[11px] text-fg-muted mt-1">
+                            {t("自动上传到 OpenList / R2 / S3 时自动创建对应子目录。", "Auto-creates subfolders when uploading to OpenList / R2 / S3.")}
+                          </p>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="auto-clean-synced-days">
+                            {t("已同步本地副本保留天数（0 = 不自动清理）", "Auto-clean Synced Local Copies After (days, 0 = off)")}
+                          </label>
+                          <Input
+                            id="auto-clean-synced-days"
+                            type="number"
+                            min={0}
+                            max={3650}
+                            value={autoCleanDaysInput}
+                            onChange={(e) => setAutoCleanDaysInput(e.target.value)}
+                          />
+                          <p className="text-[11px] text-fg-muted mt-1">
+                            {t("保留本地副本时可设如 7 天，满期后自动释放本机空间。", "Useful when keeping local copies temporarily (e.g. 7 days).")}
+                          </p>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -1464,14 +1621,34 @@ export default function SettingsPage() {
                       <span className="text-[11px] text-fg-muted">{t("快捷选择：", "Presets:")}</span>
                       {[
                         {
-                          label: t("Nemotron 3.5 Super VL（英伟达默认）", "Nemotron 3.5 Super VL (NVIDIA)"),
+                          label: t("MiniCPM-V 4.7 35B（AMD Radeon）", "MiniCPM-V 4.7 35B (AMD)"),
+                          apiBase: "https://developer.amd.com.cn/radeon/api/v1",
+                          model: "MiniCPM-V-4.7-35B-A3B",
+                        },
+                        {
+                          label: t("Nemotron 3.5 Super VL（英伟达）", "Nemotron 3.5 Super VL (NVIDIA)"),
                           apiBase: "https://integrate.api.nvidia.com/v1",
                           model: "nvidia/nemotron-3.5-super-vl-120b-a12b",
                         },
                         {
-                          label: t("Nemotron 3 Nano Omni 30B（英伟达更快）", "Nemotron 3 Nano Omni 30B (NVIDIA)"),
+                          label: t("Qwen4 35B-A3B（英伟达快）", "Qwen4 35B-A3B (NVIDIA)"),
+                          apiBase: "https://integrate.api.nvidia.com/v1",
+                          model: "qwen/qwen4-35b-a3b",
+                        },
+                        {
+                          label: t("GLM-5.3 Flash（英伟达中文强）", "GLM-5.3 Flash (NVIDIA)"),
+                          apiBase: "https://integrate.api.nvidia.com/v1",
+                          model: "z-ai/glm-5.3-flash",
+                        },
+                        {
+                          label: t("Nemotron 3 Nano Omni 30B（英伟达）", "Nemotron 3 Nano Omni 30B (NVIDIA)"),
                           apiBase: "https://integrate.api.nvidia.com/v1",
                           model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                        },
+                        {
+                          label: t("Gemini 3.5 Flash（Google）", "Gemini 3.5 Flash (Google)"),
+                          apiBase: "https://generativelanguage.googleapis.com/v1beta/openai",
+                          model: "gemini-3.5-flash",
                         },
                         {
                           label: t("Gemini 3.5 Flash Lite（Google）", "Gemini 3.5 Flash Lite (Google)"),
@@ -1499,6 +1676,42 @@ export default function SettingsPage() {
                           {preset.label}
                         </button>
                       ))}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-border-subtle bg-bg-secondary/30 p-3.5 space-y-3">
+                    <div>
+                      <div className="text-xs font-semibold text-fg-primary">
+                        {t("备用视觉模型（可选，主模型超时或拒答时自动回退）", "Fallback Vision Model (Optional)")}
+                      </div>
+                      <p className="text-[11px] text-fg-muted mt-0.5">
+                        {t("留空则不启用备用模型；填写后当主模型限流、超时或拒答时自动无缝切换。", "Automatically used if the primary vision model fails, times out, or refuses.")}
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <Input
+                        className="font-mono text-xs"
+                        placeholder={t("备用 API Base（如 https://integrate.api.nvidia.com/v1）", "Fallback API Base URL")}
+                        value={settings.ai_snapshot_fallback_api_base || ""}
+                        onChange={(e) => setSettings({ ...settings, ai_snapshot_fallback_api_base: e.target.value })}
+                      />
+                      <Input
+                        className="font-mono text-xs"
+                        placeholder={t("备用模型名（如 qwen/qwen4-35b-a3b）", "Fallback Model Name")}
+                        value={settings.ai_snapshot_fallback_model || ""}
+                        onChange={(e) => setSettings({ ...settings, ai_snapshot_fallback_model: e.target.value })}
+                      />
+                      <Input
+                        type="password"
+                        className="font-mono text-xs"
+                        placeholder={
+                          settings.ai_snapshot_fallback_has_api_key
+                            ? t("已保存备用 Key（留空保持不变）", "Saved (leave blank to keep)")
+                            : t("备用 API Key", "Fallback API Key")
+                        }
+                        value={settings.ai_snapshot_fallback_api_key || ""}
+                        onChange={(e) => setSettings({ ...settings, ai_snapshot_fallback_api_key: e.target.value })}
+                      />
                     </div>
                   </div>
 
@@ -1795,6 +2008,75 @@ export default function SettingsPage() {
                       onChange={(checked) => setSettings({ ...settings, telegram_silent: checked })}
                       ariaLabel={t("静音推送", "Silent notifications")}
                     />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 rounded-xl border border-border-subtle bg-bg-secondary/40 px-3.5 py-2.5">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-fg-primary">{t("推送附带封面预览图", "Attach Cover Image to Notifications")}</div>
+                      <p className="text-[11px] text-fg-muted mt-0.5">
+                        {t("录制完成或转存完成时自动附带精选封面图（若封面不存在则自动回退纯文字）。", "Attaches the curated cover photo on recording/upload completion.")}
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.tg_send_cover_photo ?? true}
+                      onChange={(checked) => setSettings({ ...settings, tg_send_cover_photo: checked })}
+                      ariaLabel={t("附带封面图", "Attach cover photo")}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 rounded-xl border border-border-subtle bg-bg-secondary/40 px-3.5 py-2.5">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-fg-primary">{t("启用 Telegram 双向交互机器人", "Enable Two-Way Telegram Bot Commands")}</div>
+                      <p className="text-[11px] text-fg-muted mt-0.5">
+                        {t(
+                          "仅响应上方已绑定的 Chat ID：支持 /status /live /daily /rec /stop /addroom，直接发视频/图集链接即可自动解析并保存。",
+                          "Responds only to your configured Chat ID: /status, /live, /daily, /rec, /stop, /addroom, or paste any media link to parse & save."
+                        )}
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={Boolean(settings.tg_bot_interactive_enabled)}
+                      onChange={(checked) => setSettings({ ...settings, tg_bot_interactive_enabled: checked })}
+                      ariaLabel={t("启用 Telegram 交互机器人", "Enable interactive Telegram bot")}
+                    />
+                  </div>
+
+                  <div className="rounded-xl border border-border-subtle bg-bg-secondary/40 px-3.5 py-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-fg-primary">{t("夜间免打扰时段（静音推送）", "Quiet Hours (Silent Delivery)")}</div>
+                        <p className="text-[11px] text-fg-muted mt-0.5">
+                          {t("时段内常规通知自动静音（安全告警与系统宕机告警仍正常提醒）。", "Mutes non-urgent alerts during the configured window (security/system alerts still ring).")}
+                        </p>
+                      </div>
+                      <ToggleSwitch
+                        checked={Boolean(settings.notify_quiet_enabled)}
+                        onChange={(checked) => setSettings({ ...settings, notify_quiet_enabled: checked })}
+                        ariaLabel={t("夜间免打扰", "Quiet hours")}
+                      />
+                    </div>
+                    {settings.notify_quiet_enabled && (
+                      <div className="grid grid-cols-2 gap-3 pt-1">
+                        <div>
+                          <label className="block text-[11px] text-fg-muted mb-1" htmlFor="quiet-start">{t("开始时间", "Start")}</label>
+                          <Input
+                            id="quiet-start"
+                            type="time"
+                            value={settings.notify_quiet_start || "23:00"}
+                            onChange={(e) => setSettings({ ...settings, notify_quiet_start: e.target.value })}
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-fg-muted mb-1" htmlFor="quiet-end">{t("结束时间", "End")}</label>
+                          <Input
+                            id="quiet-end"
+                            type="time"
+                            value={settings.notify_quiet_end || "08:00"}
+                            onChange={(e) => setSettings({ ...settings, notify_quiet_end: e.target.value })}
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2.5 pt-1">
@@ -2141,26 +2423,111 @@ export default function SettingsPage() {
               </Card>
 
               <Card>
+                <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
+                  <div className="flex items-center gap-2">
+                    <Smartphone className="h-4 w-4 text-fg-muted" aria-hidden="true" />
+                    <CardTitle>{t("Bark 推送（iOS / macOS 苹果原生通知）", "Bark Push (iOS / macOS)")}</CardTitle>
+                  </div>
+                  <ToggleSwitch
+                    checked={Boolean(settings.bark_enabled)}
+                    onChange={(checked) => setSettings({ ...settings, bark_enabled: checked })}
+                    ariaLabel={t("启用 Bark 推送", "Enable Bark push")}
+                  />
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  <p className="text-xs text-fg-muted">
+                    {t("国内直连免翻墙，复用上方同一套事件开关与免打扰时段。", "Direct Apple APNs push via Bark; shares the event toggles and quiet hours above.")}
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="bark-server">
+                        {t("Bark 服务地址", "Bark Server URL")}
+                      </label>
+                      <Input
+                        id="bark-server"
+                        className="font-mono text-xs"
+                        placeholder="https://api.day.app"
+                        value={settings.bark_server_url || ""}
+                        onChange={(e) => setSettings({ ...settings, bark_server_url: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="bark-key">
+                        {t("Bark Device Key", "Bark Device Key")}
+                      </label>
+                      <Input
+                        id="bark-key"
+                        type="password"
+                        className="font-mono text-xs"
+                        placeholder={
+                          settings.bark_has_device_key
+                            ? t("已保存（留空保持不变）", "Saved (leave blank to keep)")
+                            : t("在 Bark App 首页复制 Device Key", "Paste your Bark Device Key")
+                        }
+                        value={settings.bark_device_key || ""}
+                        onChange={(e) => setSettings({ ...settings, bark_device_key: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button type="button" variant="outline" size="sm" disabled={testingBark} onClick={testBark}>
+                      <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                      {testingBark ? t("推送中…", "Sending…") : t("发送 Bark 测试", "Send Bark Test")}
+                    </Button>
+                  </div>
+                  {barkTestResult && <Alert variant={barkTestResult.ok ? "success" : "error"}>{barkTestResult.text}</Alert>}
+                </CardContent>
+              </Card>
+
+              <Card>
                 <CardHeader>
                   <div className="flex items-center gap-2">
                     <Plug className="h-4 w-4 text-fg-muted" aria-hidden="true" />
-                    <CardTitle>{t("通用 Webhook 回调", "Generic Webhook")}</CardTitle>
+                    <CardTitle>{t("Webhook / 群机器人回调", "Webhook & Chat Bot Integration")}</CardTitle>
                   </div>
                 </CardHeader>
-                <CardContent>
-                  <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="webhook-url">
-                    {t("Webhook 回调地址（可选）", "Webhook URL (Optional)")}
-                  </label>
-                  <Input
-                    id="webhook-url"
-                    type="url"
-                    placeholder="https://example.com/webhook"
-                    value={settings.webhook_url || ""}
-                    onChange={(e) => setSettings({ ...settings, webhook_url: e.target.value })}
-                  />
-                  <p className="text-[11px] text-fg-muted mt-1.5">
-                    {t("录制或转存任务完成、失败时自动向该地址发送 JSON 事件推送。", "Receives JSON POST events when recordings or transfers finish or fail.")}
-                  </p>
+                <CardContent className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="webhook-url">
+                        {t("Webhook 回调地址（可选）", "Webhook URL (Optional)")}
+                      </label>
+                      <Input
+                        id="webhook-url"
+                        type="url"
+                        placeholder="https://example.com/webhook"
+                        value={settings.webhook_url || ""}
+                        onChange={(e) => setSettings({ ...settings, webhook_url: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-fg-secondary mb-1.5" htmlFor="webhook-format">
+                        {t("消息格式模板", "Payload Format")}
+                      </label>
+                      <Select
+                        id="webhook-format"
+                        value={settings.webhook_format || "generic"}
+                        onChange={(e) => setSettings({ ...settings, webhook_format: e.target.value })}
+                      >
+                        <option value="generic">{t("通用 JSON（带 HMAC 签名）", "Generic JSON (HMAC)")}</option>
+                        <option value="feishu">{t("飞书群机器人", "Feishu / Lark Bot")}</option>
+                        <option value="wecom">{t("企业微信机器人", "WeCom Bot")}</option>
+                        <option value="dingtalk">{t("钉钉群机器人", "DingTalk Bot")}</option>
+                        <option value="discord">{t("Discord Webhook", "Discord Webhook")}</option>
+                        <option value="ntfy">{t("ntfy 推送", "ntfy")}</option>
+                      </Select>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button type="button" variant="outline" size="sm" disabled={testingWebhook || !(settings.webhook_url || "").trim()} onClick={testWebhook}>
+                      <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                      {testingWebhook ? t("发送中…", "Sending…") : t("发送 Webhook 测试", "Test Webhook")}
+                    </Button>
+                    <span className="text-[11px] text-fg-muted">
+                      {t("选择飞书/企微/钉钉/Discord/ntfy 后将自动以可读中文排版推送全部已开启事件。", "Chat formats deliver readable alerts for all enabled notification events.")}
+                    </span>
+                  </div>
+                  {webhookTestResult && <Alert variant={webhookTestResult.ok ? "success" : "error"}>{webhookTestResult.text}</Alert>}
                 </CardContent>
               </Card>
 
@@ -2703,7 +3070,10 @@ export default function SettingsPage() {
                     <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-fg-primary text-[11px] font-semibold text-bg-primary">3</span>
                     <div>
                       <span className="font-semibold text-fg-primary">{t("添加动作「获取词典值」：", "Add 'Get Dictionary Value': ")}</span>
-                      {t("键直接填 data.download_urls（注意大小写和小数点），词典自动连接上一步的「URL 的内容」。", "Set Key to data.download_urls from Contents of URL.")}
+                      {t(
+                        "键建议填 data.preferred_download_urls（抖音/快手/皮皮虾等优先直连 CDN 更快，不直连的平台自动走服务器代理；也可填 data.download_urls 全部走代理），词典自动连接上一步的「URL 的内容」。",
+                        "Set Key to data.preferred_download_urls (direct CDN when safe, proxy fallback otherwise; or data.download_urls for proxy-only)."
+                      )}
                     </div>
                   </li>
                   <li className="flex gap-2.5 rounded-lg border border-border-subtle bg-bg-elevated px-3 py-2.5">
@@ -2721,6 +3091,12 @@ export default function SettingsPage() {
                     </div>
                   </li>
                 </ol>
+                <div className="rounded-lg border border-border-subtle bg-bg-secondary/50 px-3 py-2.5 text-[11px] text-fg-secondary space-y-1">
+                  <div className="font-semibold text-fg-primary">{t("进阶快捷指令玩法：", "Advanced Shortcuts Tips:")}</div>
+                  <div>• {t("仅静默存网盘不存手机相册：JSON 增加 \"save_only\": true，随后用「显示通知」展示 data.summary_text。", "Cloud-only silent save: add \"save_only\": true and show data.summary_text as a notification.")}</div>
+                  <div>• {t("一键提取视频音频：将 media_kind 设为 \"audio\"（可选 audio_format: \"m4a\" 或 \"mp3\"）。", "Audio extraction: set media_kind to \"audio\" (optional audio_format: \"m4a\" or \"mp3\").")}</div>
+                  <div>• {t("分享直播间一键加监控（需读写权限 Key）：POST /api/v1/shortcuts/add-room，JSON 填 {\"url\": 快捷指令输入}。", "Quick-add live room (read/write key): POST /api/v1/shortcuts/add-room with {\"url\": Shortcut Input}.")}</div>
+                </div>
               </CardContent>
             </Card>
             </div>

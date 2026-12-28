@@ -19,6 +19,7 @@ import redis
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from adapters.platforms.live.kuaishou.adapter import get_cookie_pool_status as get_kuaishou_cookie_pool_status
 from app.config import config
 from app.livephoto import build_live_photo_artifact
 from app.mux import iter_mux_stream, start_mux_process
@@ -742,7 +743,7 @@ def internal_livephoto_build(req: LivePhotoBuildRequest, x_internal_token: str |
 @app.post("/internal/media/mux")
 def internal_media_mux(req: MediaMuxRequest, x_internal_token: str | None = Header(default=None)):
     _verify_internal(x_internal_token)
-    if not req.video_urls:
+    if not req.video_urls and not (req.audio_only and req.audio_urls):
         raise HTTPException(status_code=400, detail="video_urls is required")
     try:
         session = start_mux_process(
@@ -750,6 +751,8 @@ def internal_media_mux(req: MediaMuxRequest, x_internal_token: str | None = Head
             audio_urls=req.audio_urls or [],
             platform_code=req.platform_code,
             headers=req.headers or {},
+            audio_only=bool(req.audio_only),
+            audio_format=req.audio_format or "m4a",
         )
     except SSRFError as exc:
         logger.warning("media mux blocked by SSRF guard: %s", redact_text(str(exc)))
@@ -765,11 +768,24 @@ def internal_media_mux(req: MediaMuxRequest, x_internal_token: str | None = Head
         logger.warning("media mux produced no data for platform=%s", req.platform_code)
         raise HTTPException(status_code=502, detail="音视频合并失败，请稍后重试")
 
+    media_type = "video/mp4"
+    if req.audio_only:
+        media_type = "audio/mpeg" if (req.audio_format or "").strip().lower() == "mp3" else "audio/mp4"
     return StreamingResponse(
         iter_mux_stream(session, first_chunk),
-        media_type="video/mp4",
+        media_type=media_type,
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.get("/internal/platforms/kuaishou/cookie-pool")
+def internal_kuaishou_cookie_pool(
+    user_id: Optional[str] = None,
+    x_internal_token: str | None = Header(default=None),
+):
+    _verify_internal(x_internal_token)
+    with _labeled_cookie_files_for_user(user_id, platform_code="kuaishou") as labeled_files:
+        return get_kuaishou_cookie_pool_status(labeled_files)
 
 
 @app.get("/internal/platforms/{code}/health")

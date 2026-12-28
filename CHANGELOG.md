@@ -1,5 +1,33 @@
 # 更新日志
 
+## v0.4.0（2026-12-28）
+
+### 架构精简（5 容器 + 1 统一多架构镜像）
+
+- **7 容器 → 5 默认容器**：前端切换为 Next.js 静态导出（`output: "export"`），由 Go `aclex-api` 直接托管在 `:8080`（带 `/_next/static` 长期不可变缓存、HTML `no-store` 与安全响应头），彻底移除独立 Node.js `web` 容器；`docker-socket-proxy` 移入可选 `profiles: ["docker-stats"]`。
+- **4 构建包 → 1 统一多架构包（`ghcr.io/gmliy/aclex`）**：新增根目录多阶段 `Dockerfile`（移除未使用的 Debian `nodejs`，内置 `fonts-dejavu-core` 与 `tzdata`），`api` / `parser` / `recorder` 共享单一 `amd64` + `arm64` 镜像；移除废弃的 `apps/scheduler`、`services/downloader` 与旧分服务 Dockerfile，拉取流量与磁盘占用大幅降低。
+- **版本号自动同步**：侧边栏自动同步 `/api/v1/system/health` 返回的后端真实版本，移除 `compose.yaml` 从 `.env` 覆盖 `APP_VERSION` 的配置，彻底避免升级后显示旧版本号。
+
+### 新功能
+
+- **多渠道通知与 Telegram 双向交互机器人**：
+  - Telegram 支持 3 次失败退避重试与 429 `retry_after`、录制/转存完成附带封面图推送、勿扰时段（系统/安全告警自动穿透）。
+  - 新增 **Bark（iOS/macOS）** 推送与一键测试；新增 **飞书 / 企业微信 / 钉钉 / Discord / ntfy** 格式化 Webhook 与测试接口。
+  - 新增可选 **Telegram 双向交互机器人**（严格校验已配置的 `chat_id`），支持 `/help`、`/status`、`/live`、`/daily`、`/rec`、`/stop`、`/addroom`、`/parse` 及直接发送链接自动解析保存。
+- **AI 视觉挑图全面升级**：新增 7 组主流视觉模型预设（MiniCPM-V 4.7、NVIDIA Nemotron/Qwen/GLM-5.3、Gemini 3.5 Flash/Lite），按模型家族精准控制思考模式（含 Gemini `reasoning_effort: "none"`），新增备用视觉模型自动故障转移、安全拒答首批短路、多批次封面决胜轮，以及媒体库一键「AI 重挑封面/截图」（`POST /api/v1/media/{id}/re-curate-snapshots`）。
+- **直播录制与归档增强**：
+  - 新增 **虎牙（huya）** 原生直播适配与抗校验流地址解析（共 16 平台）；
+  - 失败/中断录播支持保留分片一键「重新合并」（`POST /api/v1/recordings/{id}/retry-merge`）；
+  - 直播间编辑弹窗新增单房间**定时监控窗口（`schedule_start`/`schedule_end`）**、**独立归档目录（`target_dir`）**与**跳过 AI 挑图（`skip_ai_snapshot`）**；
+  - 新增 `{platform}/{streamer}` 归档子目录模板（OpenList 自动递归建目录）、已同步本地文件 N 天自动清理及快手 Cookie 池实时状态面板。
+- **解析与快捷指令增强**：支持视频一键提取 `.m4a`/`.mp3` 音频、重复链接提醒；`POST /api/v1/parser/auto` 新增 `media_kind: "audio"` 与 `save_only: true`，新增 `POST /api/v1/shortcuts/add-room` 分享直播间一键加监控。
+
+### 修复与安全加固
+
+- 修复调度器 `recoverStuckTasks` 的 PostgreSQL `text * interval` 语法报错（改用 `make_interval`）并记录恢复错误日志；补齐 `ended_at IS NULL` 活跃录制过滤；新增 `live_monitor_tasks` 3 天分批自动清理与索引。
+- 修复 `recorder` 无加密密钥导致开录/失败/Cookie 失效通知静默失败的问题，改为经内部令牌接口委派 `api` 统一发送。
+- 修复安全告警客户端 IP 获取绕过 `TrustedProxyCIDRs`、部分保存设置重置分段时长、总览统计时区以及全新安装迁移文件权限（统一 `chmod 644`）问题；补齐 `api` 容器 `FFMPEG_MERGE_TIMEOUT_SECONDS`。
+
 ## v0.3.0（2026-12-27）
 
 ### 新功能

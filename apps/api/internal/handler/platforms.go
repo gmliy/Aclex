@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -506,8 +507,39 @@ func (s *Server) CheckPlatformHealth(w http.ResponseWriter, r *http.Request) {
 				Account:      acc,
 				Reason:       reason,
 				Source:       "平台健康检查",
+				ForceAlert:   cookieStatus == "expired" || cookieStatus == "invalid_format",
 			})
 		}
 	}
 	response.OK(w, map[string]any{"code": code, "health_status": status, "last_error": errMsg, "cookie_account": cookieAccount, "message": checkMsg, "cookie_status": cookieStatus})
+}
+
+// GetKuaishouCookiePoolStatus handles GET /api/v1/platforms/kuaishou/cookie-pool
+// and returns per-label cooldown / captcha status from the parser worker.
+func (s *Server) GetKuaishouCookiePoolStatus(w http.ResponseWriter, r *http.Request) {
+	uid := middleware.UserIDFromContext(r.Context())
+	poolURL := s.Cfg.ParserServiceURL + "/internal/platforms/kuaishou/cookie-pool?user_id=" + url.QueryEscape(uid)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, poolURL, nil)
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to construct pool status request")
+		return
+	}
+	req.Header.Set("X-Internal-Token", s.Cfg.InternalServiceToken)
+	resp, err := s.HTTPClient.Do(req)
+	if err != nil {
+		response.Error(w, http.StatusBadGateway, response.CodeInternalError, "无法获取快手 Cookie 池状态")
+		return
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if resp.StatusCode >= 400 {
+		response.Error(w, http.StatusBadGateway, response.CodeInternalError, "解析服务返回快手 Cookie 池状态异常")
+		return
+	}
+	var payload any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		response.Error(w, http.StatusBadGateway, response.CodeInternalError, "快手 Cookie 池状态解析失败")
+		return
+	}
+	response.OK(w, payload)
 }

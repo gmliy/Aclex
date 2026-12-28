@@ -427,6 +427,121 @@ func (s *Server) DeleteMediaImageGroup(w http.ResponseWriter, r *http.Request) {
 	response.OK(w, map[string]any{"deleted_count": deleted, "freed_bytes": freedBytes})
 }
 
+// RecurateMediaSnapshots handles POST /api/v1/media/{id}/re-curate-snapshots:
+// queues a media-worker job to re-run AI (or local) cover & highlight snapshot
+// selection on an existing local recording video.
+func (s *Server) RecurateMediaSnapshots(w http.ResponseWriter, r *http.Request) {
+	uid := middleware.UserIDFromContext(r.Context())
+	id := r.PathValue("id")
+	if !isValidUUID(id) {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid media file id")
+		return
+	}
+	var storagePath, sourceType, title, fileName string
+	var sourceTaskID, platformCode *string
+	var rawMeta json.RawMessage
+	err := s.DB.Pool.QueryRow(r.Context(), `
+		SELECT storage_path, source_type, title, file_name, source_task_id::text, platform_code, COALESCE(metadata, '{}'::jsonb)
+		FROM media_files
+		WHERE id = $1::uuid AND user_id = $2::uuid
+	`, id, uid).Scan(&storagePath, &sourceType, &title, &fileName, &sourceTaskID, &platformCode, &rawMeta)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			response.Error(w, http.StatusNotFound, response.CodeNotFound, "media file not found")
+			return
+		}
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to load media file")
+		return
+	}
+	if sourceType != "recording" {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "仅录播视频支持重新 AI 挑图")
+		return
+	}
+	absPath, rErr := s.Storage.ResolvePath(storagePath)
+	if rErr != nil {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "本地文件路径无效")
+		return
+	}
+	if info, statErr := os.Stat(absPath); statErr != nil || info.IsDir() {
+		response.Error(w, http.StatusNotFound, response.CodeNotFound, "本地录播文件已不存在（若已转存并删除本地副本，无法重新抽帧）")
+		return
+	}
+	sessID := ""
+	if sourceTaskID != nil {
+		sessID = strings.TrimSpace(*sourceTaskID)
+	}
+	plat := ""
+	if platformCode != nil {
+		plat = strings.TrimSpace(*platformCode)
+	}
+	if err := s.Queue.Enqueue(r.Context(), queue.QueueMediaPostprocess, map[string]any{
+		"job_type":      "recording_recurate",
+		"media_id":      id,
+		"session_id":    sessID,
+		"user_id":       uid,
+		"platform_code": plat,
+		"storage_path":  storagePath,
+		"title":         title,
+		"file_name":     fileName,
+	}); err != nil {
+		response.Error(w, http.StatusServiceUnavailable, response.CodeInternalError, "后处理队列不可用，请稍后重试")
+		return
+	}
+	response.JSON(w, http.StatusAccepted, response.Envelope{
+		Code:    response.CodeOK,
+		Message: "success",
+		Data: map[string]any{
+			"media_id": id,
+			"status":   "queued",
+			"message":  "已提交重新精选封面与截图任务，稍后刷新查看效果",
+		},
+	})
+}
+
+// InternalUpdateMediaCover updates cover_path on a media_files row after
+// media-worker re-curates a recording's cover image.
+func (s *Server) InternalUpdateMediaCover(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !isValidUUID(id) {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid media file id")
+		return
+	}
+	var req struct {
+		CoverPath string `json:"cover_path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.CoverPath) == "" {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "cover_path is required")
+		return
+	}
+	trimmed := strings.TrimSpace(req.CoverPath)
+	if abs, err := s.Storage.ResolvePath(trimmed); err != nil {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid cover_path")
+		return
+	} else if info, statErr := os.Stat(abs); statErr != nil || info.IsDir() {
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "cover_path does not exist on disk")
+		return
+	}
+	var uid string
+	if err := s.DB.Pool.QueryRow(r.Context(), `
+		UPDATE media_files SET cover_path = $2, updated_at = NOW() WHERE id = $1::uuid RETURNING user_id::text
+	`, id, trimmed).Scan(&uid); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			response.Error(w, http.StatusNotFound, response.CodeNotFound, "media file not found")
+			return
+		}
+		response.Error(w, http.StatusInternalServerError, response.CodeInternalError, "failed to update cover_path")
+		return
+	}
+	_ = s.Queue.PublishEvent(r.Context(), queue.TaskEvent{
+		UserID:    uid,
+		TaskType:  "media",
+		TaskID:    id,
+		EventType: "updated",
+		Status:    "completed",
+	})
+	response.OK(w, map[string]string{"updated": id, "cover_path": trimmed})
+}
+
 func (s *Server) StreamMediaFile(w http.ResponseWriter, r *http.Request) {
 	uid := middleware.UserIDFromContext(r.Context())
 	id := r.PathValue("id")
@@ -1396,7 +1511,8 @@ func (s *Server) SystemOverview(w http.ResponseWriter, r *http.Request) {
 	uid := middleware.UserIDFromContext(r.Context())
 	role := middleware.RoleFromContext(r.Context())
 	var todayParses, runningTasks, activeRecordings, totalMediaFiles int64
-	_ = s.DB.Pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM parse_tasks WHERE user_id = $1::uuid AND created_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai')`, uid).Scan(&todayParses)
+	tz := quotaTimezoneSQL(s.Cfg.QuotaTimezone)
+	_ = s.DB.Pool.QueryRow(r.Context(), fmt.Sprintf(`SELECT COUNT(*) FROM parse_tasks WHERE user_id = $1::uuid AND created_at >= (date_trunc('day', now() AT TIME ZONE '%s') AT TIME ZONE '%s')`, tz, tz), uid).Scan(&todayParses)
 	_ = s.DB.Pool.QueryRow(r.Context(), `
 		SELECT (SELECT COUNT(*) FROM parse_tasks WHERE user_id = $1::uuid AND status IN ('queued','running','retrying'))
 		     + (SELECT COUNT(*) FROM media_files WHERE user_id = $1::uuid AND upload_status = 'uploading')

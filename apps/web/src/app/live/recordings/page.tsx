@@ -69,6 +69,7 @@ export default function LiveRecordingsPage() {
   const [clearing, setClearing] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [stoppingId, setStoppingId] = useState<string | null>(null);
+  const [retryingMergeId, setRetryingMergeId] = useState<string | null>(null);
   const [previewItem, setPreviewItem] = useState<MediaPreviewItem | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const inFlightRef = useRef(false);
@@ -146,6 +147,20 @@ export default function LiveRecordingsPage() {
       toast.error(e instanceof Error ? e.message : t("停止录制失败", "Failed to stop recording"));
     } finally {
       setStoppingId(null);
+    }
+  };
+
+  const retryMergeSession = async (id: string) => {
+    if (retryingMergeId) return;
+    setRetryingMergeId(id);
+    try {
+      const res = await apiFetch<{ message?: string }>(`/api/v1/recordings/${id}/retry-merge`, { method: "POST" });
+      toast.success(res.data?.message || t("已重新提交录播分片合并。", "Re-queued recording merge."));
+      void load(true);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("重新合并失败", "Failed to retry merge"));
+    } finally {
+      setRetryingMergeId(null);
     }
   };
 
@@ -405,16 +420,29 @@ export default function LiveRecordingsPage() {
                                 </Button>
                               </>
                             )}
+                            {(s.status === "failed" || s.status === "interrupted") && !s.final_media_file_id && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="flex-1"
+                                disabled={retryingMergeId === s.id}
+                                onClick={() => retryMergeSession(s.id)}
+                                title={t("使用保留的 .ts 临时分片重新合并", "Retry merging preserved .ts segments")}
+                              >
+                                <RotateCcw className={`h-3.5 w-3.5 ${retryingMergeId === s.id ? "animate-spin" : ""}`} aria-hidden="true" />
+                                {retryingMergeId === s.id ? t("提交中…", "Retrying…") : t("重新合并", "Retry Merge")}
+                              </Button>
+                            )}
                             <Button
                               variant="danger"
                               size="sm"
-                              className={s.final_media_file_id ? "" : "flex-1"}
+                              className={s.final_media_file_id || ((s.status === "failed" || s.status === "interrupted") && !s.final_media_file_id) ? "" : "flex-1"}
                               disabled={deletingId === s.id}
                               onClick={() => deleteRecordDirect(s)}
                               title={t("仅删除记录（保留视频文件）", "Delete record only")}
                             >
                               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                              {!s.final_media_file_id && (deletingId === s.id ? t("删除中…", "Deleting…") : t("删除记录", "Delete"))}
+                              {!s.final_media_file_id && s.status !== "failed" && s.status !== "interrupted" && (deletingId === s.id ? t("删除中…", "Deleting…") : t("删除记录", "Delete"))}
                             </Button>
                           </>
                         )}
@@ -490,6 +518,18 @@ export default function LiveRecordingsPage() {
                                 <Download className="h-3.5 w-3.5" aria-hidden="true" /> {t("下载", "Download")}
                               </Button>
                             </>
+                          )}
+                          {(s.status === "failed" || s.status === "interrupted") && !s.final_media_file_id && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="flex-1"
+                              disabled={retryingMergeId === s.id}
+                              onClick={() => retryMergeSession(s.id)}
+                            >
+                              <RotateCcw className={`h-3.5 w-3.5 ${retryingMergeId === s.id ? "animate-spin" : ""}`} aria-hidden="true" />
+                              {retryingMergeId === s.id ? t("提交中…", "Retrying…") : t("重新合并", "Retry Merge")}
+                            </Button>
                           )}
                           <Button
                             variant="danger"
@@ -580,6 +620,18 @@ export default function LiveRecordingsPage() {
                                     <Download className="h-3.5 w-3.5" aria-hidden="true" />
                                   </Button>
                                 </>
+                              )}
+                              {(s.status === "failed" || s.status === "interrupted") && !s.final_media_file_id && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={retryingMergeId === s.id}
+                                  onClick={() => retryMergeSession(s.id)}
+                                  aria-label={t("重新合并", "Retry merge")}
+                                  title={t("使用保留的 .ts 分片重新合并", "Retry merge from preserved segments")}
+                                >
+                                  <RotateCcw className={`h-3.5 w-3.5 ${retryingMergeId === s.id ? "animate-spin" : ""}`} aria-hidden="true" />
+                                </Button>
                               )}
                               <Button
                                 variant="danger"

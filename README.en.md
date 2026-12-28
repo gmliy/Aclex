@@ -28,13 +28,13 @@ A self-hosted media parser, zero-disk streaming proxy, and automated live-stream
 
 ## Features
 
-- **Zero-disk media parsing** — Supports Douyin, Kuaishou, Bilibili, YouTube, TikTok, X, Twitch, Instagram, Pinterest, Pixiv (native cookie-free AJAX), and generic sites; on-the-fly HD DASH remuxing, HLS VOD-to-MP4 remuxing, and streaming gallery ZIPs.
+- **Zero-disk media parsing & audio extraction** — Supports Douyin, Kuaishou, Bilibili, Weibo, Xiaohongshu, Pipixia, YouTube, TikTok, X, Twitch, Instagram, Pinterest, Pixiv, and generic sites; on-the-fly HD DASH remuxing, **one-click `.m4a`/`.mp3` audio extraction**, duplicate URL hints, and streaming gallery ZIPs.
 - **Cross-platform Live Photos** — Motion MP4, Apple `.livp` / `.mov` (for native LIVE badge via Actions), and Android Motion Photo `MVIMG_*.jpg` (Google Motion Photo XMP).
-- **Automated live recording (15 platforms)** — Douyin, Bilibili (supports streamer UID), Kuaishou, YY Live, Douyu, NetEase CC, Longzhu, SOOP, PandaTV, Inke, Huajiao, 6.cn, Jiuxiu, Twitch, YouTube; segmented recording, reconnects, offline double-check, lossless MP4 merge, and covers.
-- **Multi-backend storage** — **Local**, **Cloudflare R2**, **S3-compatible** (AWS S3 / OSS / COS / MinIO), and **OpenList** (115 / Quark / Google Drive), with connection tests, real cloud-drive progress tracking, **in-progress cancel, failed-upload one-click retry & dismiss**, optional local cleanup, and SigV4 presigned playback redirects.
-- **Telegram Bot notifications (9 granular toggles)** — Encrypted Bot Token storage, optional forum topic Thread ID & custom API proxy, instant failure alerts (recording / merge / upload stages), transfer completion summaries, automated Cookie expiration monitoring, worker/recorder & low-disk alerts, scheduled daily digests, and optional start/complete/live/parse toggles.
-- **Synchronous Shortcuts API** — `POST /api/v1/parser/auto` returns signed proxy URLs for one-tap saving from iOS / macOS Shortcuts.
-- **Admin UI & security** — Bilingual (ZH/EN), dark mode, SSE live updates, **live real-time container CPU/memory monitor**; dual-layer SSRF protection, AES-256-GCM encrypted credentials, non-root containers, and read-only Docker Socket Proxy.
+- **Automated live recording (16 platforms)** — Douyin, Bilibili (supports streamer UID), Kuaishou, **Huya**, YY Live, Douyu, NetEase CC, Longzhu, SOOP, PandaTV, Inke, Huajiao, 6.cn, Jiuxiu, Twitch, YouTube; seamless segmented recording, failed-recording retry-merge, per-room schedule windows, and AI vision curation with fallback model & on-demand re-curation.
+- **Multi-backend storage & auto-archiving** — **Local**, **Cloudflare R2**, **S3-compatible** (AWS S3 / OSS / COS / MinIO), and **OpenList** (115 / Quark / Google Drive), with **`{platform}/{streamer}` archive templates** (auto recursive OpenList `Mkdir`), per-room custom archive folders, optional auto-cleanup of synced local copies, and real-time upload progress.
+- **Multi-channel notifications & interactive Telegram Bot** — **Telegram** (cover-photo alerts, retry/429 backoff, optional two-way commands `/status`, `/live`, `/daily`, `/rec`, `/stop`, `/addroom`, `/parse`, and direct URL auto-parse), **Bark (iOS/macOS)**, **Feishu / WeCom / DingTalk / Discord / ntfy** formatted Webhooks, and Quiet Hours.
+- **Synchronous Shortcuts API** — `POST /api/v1/parser/auto` supports direct-URL priority, `media_kind: "audio"`, and `save_only: true`; plus `POST /api/v1/shortcuts/add-room` to subscribe to live rooms in one tap.
+- **5 containers + 1 unified GHCR image** — Go `api` serves the static Next.js export directly (no standalone Node.js `web` container), and `api` / `parser` / `recorder` share a single multi-arch image `ghcr.io/gmliy/aclex` (`amd64` + `arm64`) across 5 default containers (`postgres`, `redis`, `api`, `parser`, `recorder`) with dual-layer SSRF guards and AES-256-GCM encrypted credentials.
 
 ## Screenshots
 

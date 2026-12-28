@@ -84,6 +84,8 @@ class MediaMuxRequest(BaseModel):
     audio_urls: Optional[List[str]] = None
     platform_code: str = ""
     headers: Optional[Dict[str, str]] = None
+    audio_only: bool = False
+    audio_format: str = "m4a"  # m4a or mp3
 
 
 class LiveStreamRequest(BaseModel):

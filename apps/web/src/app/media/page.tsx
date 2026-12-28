@@ -19,6 +19,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Sparkles,
   Square,
   Trash2,
   Upload,
@@ -438,6 +439,7 @@ function MediaMoreMenu({
   onUpload,
   onRetryUpload,
   onCancelUpload,
+  onRecurate,
 }: {
   file: MediaFile;
   t: Translate;
@@ -445,6 +447,7 @@ function MediaMoreMenu({
   onUpload: (file: MediaFile, provider: UploadProvider) => void;
   onRetryUpload?: (file: MediaFile) => void;
   onCancelUpload?: (file: MediaFile) => void;
+  onRecurate?: (file: MediaFile) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
@@ -571,6 +574,20 @@ function MediaMoreMenu({
             >
               <X className="h-4 w-4 shrink-0" aria-hidden="true" />
               {t("取消上传失败状态", "Dismiss Failed Upload")}
+            </button>
+          )}
+          {file.source_type === "recording" && file.storage_backend === "local" && onRecurate && (
+            <button
+              type="button"
+              role="menuitem"
+              className={itemClass}
+              onClick={() => {
+                close();
+                onRecurate(file);
+              }}
+            >
+              <Sparkles className="h-4 w-4 shrink-0 text-amber-500" aria-hidden="true" />
+              {t("AI 重挑封面/截图", "Re-curate Snapshots")}
             </button>
           )}
           {(isUploading || isUploadFailed) && menuItems.length > 0 && (
@@ -1442,6 +1459,17 @@ export default function MediaLibraryPage() {
     }
   };
 
+  const handleRecurateSnapshots = async (file: MediaFile) => {
+    try {
+      const res = await apiFetch<{ message?: string }>(`/api/v1/media/${encodeURIComponent(file.id)}/re-curate-snapshots`, {
+        method: "POST",
+      });
+      toast.success(res.data?.message || t("已提交 AI 重挑封面与截图任务。", "Snapshot re-curation queued."));
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : t("提交重新挑图失败", "Failed to queue re-curation"));
+    }
+  };
+
   const openStreamerSnapshots = (file: MediaFile) => {
     const author = (file.metadata?.author || file.title || "").trim();
     const platformCode = (file.platform_code || "").trim().toLowerCase();
@@ -1684,6 +1712,7 @@ export default function MediaLibraryPage() {
                 <option value="pipixia">{t("皮皮虾", "Pipixia")}</option>
                 <option value="yy">{t("YY直播", "YY")}</option>
                 <option value="douyu">{t("斗鱼", "Douyu")}</option>
+                <option value="huya">{t("虎牙", "Huya")}</option>
                 <option value="netease_cc">{t("网易CC", "NetEase CC")}</option>
                 <option value="longzhu">{t("龙珠", "Longzhu")}</option>
                 <option value="soop">SOOP</option>
@@ -1958,6 +1987,7 @@ export default function MediaLibraryPage() {
                           onUpload={(file, provider) => setUploadTarget({ file, provider })}
                           onRetryUpload={handleRetryUpload}
                           onCancelUpload={handleCancelUpload}
+                          onRecurate={handleRecurateSnapshots}
                         />
                       </div>
                     </div>
@@ -2094,6 +2124,7 @@ export default function MediaLibraryPage() {
                               onUpload={(file, provider) => setUploadTarget({ file, provider })}
                               onRetryUpload={handleRetryUpload}
                               onCancelUpload={handleCancelUpload}
+                              onRecurate={handleRecurateSnapshots}
                             />
                           </div>
                         </div>
@@ -2317,6 +2348,7 @@ export default function MediaLibraryPage() {
                             onUpload={(file, provider) => setUploadTarget({ file, provider })}
                             onRetryUpload={handleRetryUpload}
                             onCancelUpload={handleCancelUpload}
+                            onRecurate={handleRecurateSnapshots}
                           />
                         </td>
                       </tr>

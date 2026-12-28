@@ -1,6 +1,6 @@
 name: Cleanup packages
 
-# Prune old GHCR image versions for the 4 aclex-* packages.
+# Prune old GHCR image versions for the unified aclex package.
 # Keeps: latest, v* release tags, and the 5 most recent sha-* builds.
 # Deletes: older sha-* versions and untagged digests, except any child
 # manifest digest still referenced by a kept version (multi-arch safety).
@@ -61,8 +61,7 @@ jobs:
           KEEP_SHA = int(os.environ.get("KEEP_SHA", "5"))
           MIN_AGE_MINUTES = int(os.environ.get("MIN_AGE_MINUTES", "60"))
           CUTOFF = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=MIN_AGE_MINUTES)
-          PACKAGES = [f"aclex-{s}" for s in
-                      ("api", "parser", "recorder", "web")]
+          PACKAGES = ["aclex"]
           API = "https://api.github.com"
 
           def api(method, path):
@@ -84,6 +83,8 @@ jobs:
                   status, data = api("GET",
                       f"/users/{OWNER}/packages/container/{pkg}/versions"
                       f"?per_page=100&page={page}")
+                  if status == 404:
+                      return []
                   if status != 200:
                       sys.exit(f"::error::{pkg}: list versions failed ({status}): {data}")
                   versions.extend(data)

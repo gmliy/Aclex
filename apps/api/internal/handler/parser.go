@@ -716,6 +716,8 @@ func applyPlatformHeaders(req *http.Request, platformCode string) {
 		req.Header.Set("Referer", "https://h5.pipix.com/")
 	case "yy":
 		req.Header.Set("Referer", "https://www.yy.com/")
+	case "huya":
+		req.Header.Set("Referer", "https://www.huya.com/")
 	case "douyu":
 		req.Header.Set("Referer", "https://www.douyu.com/")
 	case "netease_cc":
@@ -1160,6 +1162,72 @@ func (s *Server) serveMuxedMedia(
 	return true
 }
 
+func (s *Server) serveExtractedAudio(
+	w http.ResponseWriter,
+	r *http.Request,
+	videoURLs []string,
+	audioURLs []string,
+	platformCode string,
+	extraHeaders map[string]string,
+	audioFormat string,
+	isDownload bool,
+	author string,
+) bool {
+	audioFormat = strings.ToLower(strings.TrimSpace(audioFormat))
+	if audioFormat != "mp3" {
+		audioFormat = "m4a"
+	}
+	payload, err := json.Marshal(map[string]any{
+		"video_urls":    dedupeNonEmptyStrings(videoURLs),
+		"audio_urls":    dedupeNonEmptyStrings(audioURLs),
+		"platform_code": platformCode,
+		"headers":       extraHeaders,
+		"audio_only":    true,
+		"audio_format":  audioFormat,
+	})
+	if err != nil {
+		return false
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, s.Cfg.ParserServiceURL+"/internal/media/mux", bytes.NewReader(payload))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Internal-Token", s.Cfg.InternalServiceToken)
+
+	tr := &http.Transport{ResponseHeaderTimeout: 35 * time.Second}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return false
+	}
+
+	maxBytes := s.Cfg.MaxDownloadSizeMB << 20
+	if maxBytes <= 0 {
+		maxBytes = 10 << 30
+	}
+	ct := "audio/mp4"
+	if audioFormat == "mp3" {
+		ct = "audio/mpeg"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	if isDownload {
+		fname := authorTimestampDownloadFilename(platformCode, author, audioFormat)
+		w.Header().Set("Content-Disposition", formatAttachmentDisposition(fname, audioFormat))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, maxBytes))
+	return true
+}
+
 type parsedSummaryItem struct {
 	URL                 string   `json:"url"`
 	BackupURLs          []string `json:"backup_urls"`
@@ -1501,6 +1569,21 @@ func (s *Server) ProxyParseTaskMedia(w http.ResponseWriter, r *http.Request) {
 			muxAudioURLs = append(muxAudioURLs, strings.TrimSpace(au))
 		}
 		muxAudioURLs = append(muxAudioURLs, extractStringSlice(summary.RawSummary["backup_audio_urls"])...)
+
+		// On-demand audio extraction (part=audio&audio_format=m4a|mp3)
+		if part == "audio" {
+			aFmt := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("audio_format")))
+			vCands := muxVideoURLs
+			if len(vCands) == 0 {
+				vCands = candidateURLs
+			}
+			if s.serveExtractedAudio(w, r, vCands, muxAudioURLs, pCode, extraHeaders, aFmt, isDownload, summary.Author) {
+				return
+			}
+			response.Error(w, http.StatusBadGateway, response.CodeInternalError, "音频提取失败，请稍后重试")
+			return
+		}
+
 		if len(muxAudioURLs) > 0 && (needsMux || isDownload) {
 			vCands := muxVideoURLs
 			if len(vCands) == 0 {
@@ -1676,6 +1759,7 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		URL           string `json:"url"`
 		MediaKind     string `json:"media_kind"`
+		AudioFormat   string `json:"audio_format"`
 		LivePhotoMode string `json:"live_photo_mode"`
 		SaveTo        string `json:"save_to"`
 		StorageTarget string `json:"storage_target"`
@@ -1683,6 +1767,7 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 		Prefix        string `json:"prefix"`
 		DeleteLocal   *bool  `json:"delete_local"`
 		SaveWait      bool   `json:"save_wait"`
+		SaveOnly      bool   `json:"save_only"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "invalid json payload")
@@ -1693,15 +1778,24 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "valid url is required")
 		return
 	}
+	wantAudio := false
 	mediaKind := strings.ToLower(strings.TrimSpace(req.MediaKind))
 	if mediaKind == "" {
 		mediaKind = "auto"
 	}
+	if mediaKind == "audio" {
+		wantAudio = true
+		mediaKind = "video"
+	}
 	switch mediaKind {
 	case "auto", "video", "image":
 	default:
-		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "media_kind must be auto, video, or image")
+		response.Error(w, http.StatusBadRequest, response.CodeInvalidArgument, "media_kind must be auto, video, image, or audio")
 		return
+	}
+	audioFormat := strings.ToLower(strings.TrimSpace(req.AudioFormat))
+	if audioFormat != "mp3" {
+		audioFormat = "m4a"
 	}
 	livePhotoMode := strings.ToLower(strings.TrimSpace(req.LivePhotoMode))
 	if livePhotoMode == "" || livePhotoMode == "auto" {
@@ -2100,21 +2194,35 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if parsed.RawSummary != nil {
 		if pu, ok := parsed.RawSummary["play_url"].(string); ok && strings.TrimSpace(pu) != "" {
-			proxyURL := fmt.Sprintf("%s/api/v1/parser/tasks/%s/media?download=1%s", baseURL, taskID, ticketSuffix)
-			// Direct only for a single self-contained file: DASH results
-			// (needs_mux / separate audio) must go through the proxy remux.
-			needsMux, _ := parsed.RawSummary["needs_mux"].(bool)
-			audioURL, _ := parsed.RawSummary["audio_url"].(string)
-			muxVideoURL, _ := parsed.RawSummary["mux_video_url"].(string)
-			directOK := !needsMux && strings.TrimSpace(audioURL) == "" && strings.TrimSpace(muxVideoURL) == ""
-			addDownload(proxyURL, pu, directOK)
-			directURLs = append(directURLs, strings.TrimSpace(pu))
+			if wantAudio {
+				audioProxyURL := fmt.Sprintf("%s/api/v1/parser/tasks/%s/media?part=audio&audio_format=%s&download=1%s", baseURL, taskID, audioFormat, ticketSuffix)
+				addDownload(audioProxyURL, "", false)
+			} else {
+				proxyURL := fmt.Sprintf("%s/api/v1/parser/tasks/%s/media?download=1%s", baseURL, taskID, ticketSuffix)
+				// Direct only for a single self-contained file: DASH results
+				// (needs_mux / separate audio) must go through the proxy remux.
+				needsMux, _ := parsed.RawSummary["needs_mux"].(bool)
+				audioURL, _ := parsed.RawSummary["audio_url"].(string)
+				muxVideoURL, _ := parsed.RawSummary["mux_video_url"].(string)
+				directOK := !needsMux && strings.TrimSpace(audioURL) == "" && strings.TrimSpace(muxVideoURL) == ""
+				addDownload(proxyURL, pu, directOK)
+				directURLs = append(directURLs, strings.TrimSpace(pu))
+			}
 		}
 	}
 
 	if len(downloadURLs) == 0 {
 		response.Error(w, http.StatusNotFound, response.CodeNotFound, "parsed successfully but no direct downloadable video or image URL was found")
 		return
+	}
+
+	var audioDownloadURLs []string
+	if parsed.RawSummary != nil && len(parsed.Items) == 0 {
+		if pu, ok := parsed.RawSummary["play_url"].(string); ok && strings.TrimSpace(pu) != "" {
+			audioDownloadURLs = []string{
+				fmt.Sprintf("%s/api/v1/parser/tasks/%s/media?part=audio&audio_format=%s&download=1%s", baseURL, taskID, audioFormat, ticketSuffix),
+			}
+		}
 	}
 
 	downloadMode := "proxy"
@@ -2133,6 +2241,21 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 		resolution = fmt.Sprintf("%dx%d", parsed.Items[0].Width, parsed.Items[0].Height)
 	}
 
+	summaryTitle := truncateRunes(strings.TrimSpace(parsed.Title), 60)
+	if summaryTitle == "" {
+		summaryTitle = "媒体文件"
+	}
+	summaryText := fmt.Sprintf("已解析「%s」(%d项)", summaryTitle, len(downloadURLs))
+	if saveResolvedTarget != "" {
+		summaryText = fmt.Sprintf("已保存「%s」到 %s", summaryTitle, saveResolvedTarget)
+	}
+	if req.SaveOnly {
+		downloadURLs = []string{}
+		preferredURLs = []string{}
+		fallbackURLs = []string{}
+		directURLs = []string{}
+	}
+
 	respData := map[string]any{
 		"task_id":                 taskID,
 		"media_kind":              detectedKind,
@@ -2149,6 +2272,7 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 		"direct_urls":             directURLs,
 		"preferred_download_urls": preferredURLs,
 		"fallback_download_urls":  fallbackURLs,
+		"audio_download_urls":     audioDownloadURLs,
 		"download_mode":           downloadMode,
 		"download_headers":        downloadHeaders,
 		"image_urls":              imageURLs,
@@ -2157,6 +2281,8 @@ func (s *Server) SyncAutoParse(w http.ResponseWriter, r *http.Request) {
 		"motion_photo_urls":       motionPhotoURLs,
 		"items":                   structuredItems,
 		"zip_url":                 zipURL,
+		"save_only":               req.SaveOnly,
+		"summary_text":            summaryText,
 	}
 	if saveResolvedTarget != "" {
 		respData["storage_target"] = saveResolvedTarget
