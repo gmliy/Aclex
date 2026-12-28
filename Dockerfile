@@ -2,7 +2,7 @@
 # Serves api (+ embedded scheduler + static Web UI), parser (+ embedded media-worker),
 # and recorder from a single shared image across 5 Compose containers.
 
-FROM node:20.18.0-alpine3.20 AS web-builder
+FROM node:20.18.3-alpine3.20 AS web-builder
 WORKDIR /web
 COPY apps/web/package.json apps/web/package-lock.json* ./
 RUN npm ci || npm install --no-audit --no-fund
