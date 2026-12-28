@@ -737,8 +737,6 @@ func PlatformDisplayName(code string) string {
 		return "虎牙"
 	case "douyu":
 		return "斗鱼"
-	case "huya":
-		return "虎牙"
 	case "yy":
 		return "YY直播"
 	case "netease_cc":
