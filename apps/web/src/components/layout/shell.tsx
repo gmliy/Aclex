@@ -134,7 +134,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [authState, setAuthState] = useState<"checking" | "authenticated" | "unauthenticated" | "error">("checking");
   const [authRetry, setAuthRetry] = useState(0);
   const [liveCounts, setLiveCounts] = useState<{ recordings: number; tasks: number }>({ recordings: 0, tasks: 0 });
-  const [appVersion, setAppVersion] = useState<string>(pkg.version || "0.4.0");
+  const [appVersion, setAppVersion] = useState<string>(pkg.version || "0.4.1");
   const { theme, resolvedTheme, setTheme } = useTheme();
   const { locale, toggleLocale, t } = useLocale();
   const cmdInputRef = useRef<HTMLInputElement | null>(null);

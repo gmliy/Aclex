@@ -28,6 +28,8 @@ from app.ffmpeg_ops import (
     extract_thumbnail,
     make_image_thumbnail,
     merge_ts_segments,
+    probe_media,
+    trim_media_lossless,
     verify_integrity,
 )
 
@@ -52,7 +54,7 @@ def _env_int(key: str, default: int, minimum: Optional[int] = None) -> int:
 
 
 MEDIA_WORKER_CONCURRENCY = _env_int("MEDIA_WORKER_CONCURRENCY", 2, minimum=1)
-APP_VERSION = os.getenv("APP_VERSION", "0.4.0")
+APP_VERSION = os.getenv("APP_VERSION", "0.4.1")
 WORKER_ID = f"media-worker-{socket.gethostname()}"
 
 _active_lock = threading.Lock()
@@ -1084,6 +1086,200 @@ def _recurate_recording_snapshots(job: Dict[str, Any]) -> None:
                 pass
 
 
+def _update_trim_job(job_id: str, payload: Dict[str, Any], retries: int = 3) -> bool:
+    for attempt in range(max(1, retries)):
+        try:
+            resp = _http_client.patch(
+                f"{API_INTERNAL_URL}/api/v1/internal/trim-jobs/{job_id}",
+                headers=_headers(),
+                json=payload,
+                timeout=10.0,
+            )
+            if resp.status_code == 404:
+                return True
+            resp.raise_for_status()
+            return True
+        except Exception as exc:
+            logger.warning(
+                "failed to update trim job %s (attempt %d/%d): %s",
+                job_id,
+                attempt + 1,
+                max(1, retries),
+                _redact_text(exc),
+            )
+            if attempt + 1 < max(1, retries):
+                time.sleep(min(1.5 * (attempt + 1), 5.0))
+    return False
+
+
+def _trim_media_file(job: Dict[str, Any]) -> None:
+    """Losslessly trim a local media file into a new Media Library entry without touching the original."""
+    job_id = str(job.get("job_id") or "").strip()
+    source_media_id = str(job.get("source_media_id") or "").strip()
+    user_id = str(job.get("user_id") or "").strip()
+    uuid.UUID(job_id)
+    uuid.UUID(source_media_id)
+    uuid.UUID(user_id)
+
+    out_path: Optional[Path] = None
+    cover_rel: Optional[str] = None
+    try:
+        start_sec = float(job.get("start_sec", -1))
+        end_sec = float(job.get("end_sec", -1))
+        if start_sec < 0 or end_sec <= start_sec:
+            raise ValueError("裁剪起止时间不合法")
+
+        rel_storage = str(job.get("storage_path") or "").strip()
+        if not rel_storage:
+            raise ValueError("missing source storage_path")
+        src_path = (STORAGE_ROOT / rel_storage).resolve()
+        _ensure_within_dir(src_path, STORAGE_ROOT)
+        if not src_path.is_file():
+            raise FileNotFoundError("本地源视频文件不存在")
+
+        _update_trim_job(job_id, {"status": "running"})
+
+        src_duration: Optional[float] = None
+        try:
+            probe_info = probe_media(src_path)
+            raw_dur = (probe_info.get("format") or {}).get("duration")
+            if raw_dur is not None:
+                parsed = float(raw_dur)
+                if parsed > 0:
+                    src_duration = parsed
+        except Exception as exc:
+            logger.warning("trim source probe warning for %s: %s", source_media_id, _redact_text(exc))
+
+        if src_duration is not None and end_sec > src_duration + 0.5:
+            raise ValueError(f"结束时间超出视频总时长 ({src_duration:.1f}s)")
+
+        media_type = str(job.get("media_type") or "recording").strip().lower()
+        if media_type not in ("recording", "video"):
+            media_type = "recording"
+        source_type = str(job.get("source_type") or ("recording" if media_type == "recording" else "download")).strip().lower()
+        if source_type not in ("recording", "download"):
+            source_type = "recording" if media_type == "recording" else "download"
+
+        dest_folder = "recordings" if media_type == "recording" else "videos"
+        dest_dir = STORAGE_ROOT / dest_folder
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        src_size = src_path.stat().st_size
+        if src_duration and src_duration > 0:
+            est_size = int(src_size * min(1.0, (end_sec - start_sec) / src_duration))
+        else:
+            est_size = src_size
+        free_bytes = shutil.disk_usage(dest_dir).free
+        needed_bytes = min(src_size, max(est_size, 0)) + 128 * 1024 * 1024
+        if free_bytes < needed_bytes:
+            raise RuntimeError(
+                f"磁盘可用空间不足（剩余 {free_bytes // (1024 * 1024)} MB，需要约 {needed_bytes // (1024 * 1024)} MB）"
+            )
+
+        src_ext = src_path.suffix.lower().lstrip(".")
+        out_ext = src_ext if src_ext in ("mp4", "mkv", "webm", "mov", "m4v") else "mp4"
+
+        plat_code = str(job.get("platform_code") or "").strip().lower()
+        plat_label = PLATFORM_LABELS.get(plat_code, "")
+        author = str(job.get("author") or "").strip()
+        orig_title = str(job.get("orig_title") or "").strip()
+        clip_title = str(job.get("title") or "").strip() or orig_title or author or src_path.stem
+        base_name = author or orig_title or src_path.stem
+        safe_base = re.sub(r'[\\/:*?"<>|\r\n]+', "_", base_name).strip(" ._")[:50] or src_path.stem[:40]
+        if plat_label and not safe_base.startswith(f"{plat_label}_"):
+            file_stem = f"{plat_label}_{safe_base}"
+        else:
+            file_stem = safe_base
+        ts_file = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d-%H-%M")
+        out_path = _reserve_dest_path(dest_dir, f"{file_stem}_clip_{ts_file}_{job_id[:6]}.{out_ext}")
+        _ensure_within_dir(out_path, dest_dir)
+
+        trim_media_lossless(src_path, out_path, start_sec, end_sec)
+        check = verify_integrity(out_path)
+        if not check.get("verified") or int(check.get("size_bytes") or 0) <= 0:
+            raise RuntimeError(check.get("error") or "裁剪后视频完整性校验失败")
+
+        cover_rel = _try_extract_cover(out_path, f"trim_{job_id[:12]}")
+
+        mime = RECORDING_MIME_TYPES.get(out_ext)
+        if not mime:
+            mime, _ = mimetypes.guess_type(str(out_path))
+        if not mime:
+            mime = "video/mp4"
+
+        meta: Dict[str, Any] = {
+            "trimmed_from_media_id": source_media_id,
+            "trim_job_id": job_id,
+            "trim_start_sec": round(start_sec, 1),
+            "trim_end_sec": round(end_sec, 1),
+        }
+        for key in ("author", "author_url", "author_id", "author_avatar", "stream_title"):
+            val = str(job.get(key) or "").strip()
+            if val:
+                meta[key] = val
+
+        media_payload: Dict[str, Any] = {
+            "user_id": user_id,
+            "media_type": media_type,
+            "source_type": source_type,
+            "platform_code": plat_code or None,
+            "source_url": str(job.get("source_url") or "").strip() or None,
+            "title": clip_title,
+            "file_name": out_path.name,
+            "storage_path": f"{dest_folder}/{out_path.name}",
+            "mime_type": mime,
+            "file_ext": out_ext,
+            "file_size_bytes": check.get("size_bytes", 0),
+            "sha256_hash": check.get("sha256"),
+            "width": check.get("width"),
+            "height": check.get("height"),
+            "duration_seconds": check.get("duration_seconds"),
+            "integrity_status": "verified",
+            "metadata": meta,
+        }
+        if cover_rel:
+            media_payload["cover_path"] = cover_rel
+
+        new_media_id = _register_media(media_payload)
+        if not new_media_id:
+            raise RuntimeError("新裁剪视频入库失败（未返回媒体 ID）")
+
+        _update_trim_job(
+            job_id,
+            {
+                "status": "completed",
+                "new_media_id": new_media_id,
+                "new_file_name": out_path.name,
+                "new_media_type": media_type,
+                "title": clip_title,
+                "duration_seconds": check.get("duration_seconds"),
+                "file_size_bytes": check.get("size_bytes", 0),
+            },
+        )
+        logger.info(
+            "trimmed media %s [%.2fs-%.2fs] -> %s (%s)",
+            source_media_id,
+            start_sec,
+            end_sec,
+            new_media_id,
+            out_path.name,
+        )
+    except Exception as exc:
+        if out_path is not None:
+            out_path.unlink(missing_ok=True)
+        if cover_rel:
+            (STORAGE_ROOT / cover_rel).unlink(missing_ok=True)
+        safe_exc = _redact_text(exc)
+        logger.error("media trim failed for job %s (source=%s): %s", job_id, source_media_id, safe_exc)
+        _update_trim_job(
+            job_id,
+            {
+                "status": "failed",
+                "error_message": f"无损裁剪失败：{safe_exc[:400]}",
+            },
+        )
+
+
 _inflight_lock = threading.Lock()
 _inflight_jobs: set = set()
 
@@ -1091,7 +1287,13 @@ _inflight_jobs: set = set()
 def _handle_job(job: Dict[str, Any], rdb: Optional[redis.Redis] = None) -> None:
     # Duplicate delivery of the same finalize job must not run twice
     # concurrently (double registration / same-name landing races).
-    job_key = str(job.get("media_id") if job.get("job_type") == "recording_recurate" else (job.get("session_id") or job.get("task_id") or ""))
+    jtype = job.get("job_type")
+    if jtype == "recording_recurate":
+        job_key = str(job.get("media_id") or "")
+    elif jtype == "media_trim":
+        job_key = str(job.get("job_id") or "")
+    else:
+        job_key = str(job.get("session_id") or job.get("task_id") or "")
     if job_key:
         with _inflight_lock:
             if job_key in _inflight_jobs:
@@ -1099,11 +1301,12 @@ def _handle_job(job: Dict[str, Any], rdb: Optional[redis.Redis] = None) -> None:
                 return
             _inflight_jobs.add(job_key)
     try:
-        jtype = job.get("job_type")
         if jtype == "recording_finalize":
             _finalize_recording(job)
         elif jtype == "recording_recurate":
             _recurate_recording_snapshots(job)
+        elif jtype == "media_trim":
+            _trim_media_file(job)
         else:
             _finalize_download(job, rdb=rdb)
     except Exception as exc:

@@ -145,6 +145,8 @@ func main() {
 	handleAuth("POST /api/v1/media/{id}/cancel-upload", srv.CancelMediaUpload)
 	handleAuth("POST /api/v1/media/{id}/retry-upload", srv.RetryMediaUpload)
 	handleAuth("POST /api/v1/media/{id}/re-curate-snapshots", srv.RecurateMediaSnapshots)
+	handleAuth("POST /api/v1/media/{id}/trim", srv.TrimMediaFile)
+	handleAuth("GET /api/v1/media/trim-jobs/{job_id}/status", srv.GetMediaTrimJob)
 
 	// OpenList & Remote Storage
 	handleAuth("GET /api/v1/openlist/dirs", srv.ListOpenListDirs)
@@ -173,6 +175,7 @@ func main() {
 	mux.Handle("PATCH /api/v1/internal/parse-tasks/{id}", internalWrap(http.HandlerFunc(srv.InternalUpdateParseTask)))
 	mux.Handle("POST /api/v1/internal/media", internalWrap(http.HandlerFunc(srv.InternalRegisterMediaFile)))
 	mux.Handle("PATCH /api/v1/internal/media/{id}/cover", internalWrap(http.HandlerFunc(srv.InternalUpdateMediaCover)))
+	mux.Handle("PATCH /api/v1/internal/trim-jobs/{job_id}", internalWrap(http.HandlerFunc(srv.InternalUpdateMediaTrimJob)))
 	mux.Handle("GET /api/v1/internal/credentials", internalWrap(http.HandlerFunc(srv.InternalGetPlatformCredential)))
 	mux.Handle("GET /api/v1/internal/live-rooms/{id}/recording-active", internalWrap(http.HandlerFunc(srv.InternalCheckLiveRoomRecordingActive)))
 	mux.Handle("PATCH /api/v1/internal/live-rooms/{id}/status", internalWrap(http.HandlerFunc(srv.InternalUpdateLiveRoomStatus)))

@@ -403,6 +403,7 @@ export default function LiveRecordingsPage() {
                                       title: s.stream_title || s.streamer_name || s.id,
                                       mediaType: "recording",
                                       fileSizeBytes: s.file_size_bytes,
+                                      durationSeconds: s.duration_seconds,
                                     })
                                   }
                                 >
@@ -503,6 +504,7 @@ export default function LiveRecordingsPage() {
                                     title: s.stream_title || s.streamer_name || s.id,
                                     mediaType: "recording",
                                     fileSizeBytes: s.file_size_bytes,
+                                    durationSeconds: s.duration_seconds,
                                   })
                                 }
                               >
@@ -602,6 +604,7 @@ export default function LiveRecordingsPage() {
                                         title: s.stream_title || s.streamer_name || s.id,
                                         mediaType: "recording",
                                         fileSizeBytes: s.file_size_bytes,
+                                        durationSeconds: s.duration_seconds,
                                       })
                                     }
                                     aria-label={t("在线播放", "Play")}
@@ -657,7 +660,11 @@ export default function LiveRecordingsPage() {
         </CardContent>
       </Card>
 
-      <MediaPlayerModal item={previewItem} onClose={() => setPreviewItem(null)} />
+      <MediaPlayerModal
+        item={previewItem}
+        onClose={() => setPreviewItem(null)}
+        onSelectMedia={(next) => setPreviewItem(next)}
+      />
 
       <ConfirmDialog
         open={confirmClear}

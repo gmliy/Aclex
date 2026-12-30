@@ -3490,6 +3490,122 @@ def test_v160_huya_adapter_and_kuaishou_cookie_pool_status(tmp_path: Path):
     assert pool["accounts"][0]["status"] == "active"
 
 
+def test_trim_media_lossless_and_worker_flow(tmp_path, monkeypatch):
+    src = tmp_path / "recordings" / "sample.mp4"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    # Generate a tiny 6-second synthetic MP4 with audio using ffmpeg.
+    gen = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x240:r=25:d=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            str(src),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if gen.returncode != 0:
+        pytest.skip(f"ffmpeg synthetic clip generation unavailable: {gen.stderr}")
+
+    orig_size = src.stat().st_size
+    orig_hash = ffmpeg_ops.sha256_file(src)
+
+    # Direct ffmpeg_ops.trim_media_lossless check
+    out = tmp_path / "out_clip.mp4"
+    ffmpeg_ops.trim_media_lossless(src, out, 1.0, 4.0)
+    assert out.is_file() and out.stat().st_size > 0
+    info = ffmpeg_ops.verify_integrity(out)
+    assert info["verified"] is True
+    assert info["duration_seconds"] is not None and 2.0 <= info["duration_seconds"] <= 4.5
+    # Original file must be completely untouched.
+    assert src.stat().st_size == orig_size
+    assert ffmpeg_ops.sha256_file(src) == orig_hash
+
+    # Worker _trim_media_file end-to-end flow with mocked API callbacks
+    mw_main = _load_media_worker_main(monkeypatch)
+    monkeypatch.setattr(mw_main, "STORAGE_ROOT", tmp_path.resolve())
+    registered = []
+    job_updates = []
+    new_id = "11111111-2222-3333-4444-555555555555"
+
+    def _fake_register(payload):
+        registered.append(payload)
+        return new_id
+
+    def _fake_update_trim(job_id, payload, retries=3):
+        job_updates.append((job_id, payload))
+        return True
+
+    monkeypatch.setattr(mw_main, "_register_media", _fake_register)
+    monkeypatch.setattr(mw_main, "_update_trim_job", _fake_update_trim)
+
+    job_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    src_id = "99999999-8888-7777-6666-555555555555"
+    user_id = "12345678-1234-1234-1234-1234567890ab"
+    mw_main._handle_job(
+        {
+            "job_type": "media_trim",
+            "job_id": job_id,
+            "user_id": user_id,
+            "source_media_id": src_id,
+            "media_type": "recording",
+            "source_type": "recording",
+            "platform_code": "douyin",
+            "source_url": "https://live.douyin.com/12345",
+            "storage_path": "recordings/sample.mp4",
+            "file_name": "sample.mp4",
+            "orig_title": "测试主播",
+            "title": "高光片段",
+            "start_sec": 1.0,
+            "end_sec": 4.0,
+            "author": "测试主播",
+            "author_url": "https://live.douyin.com/12345",
+        }
+    )
+
+    assert len(registered) == 1
+    reg = registered[0]
+    assert reg["media_type"] == "recording"
+    assert reg["source_type"] == "recording"
+    assert "source_task_id" not in reg
+    assert reg["platform_code"] == "douyin"
+    assert reg["title"] == "高光片段"
+    assert reg["metadata"]["author"] == "测试主播"
+    assert reg["metadata"]["trimmed_from_media_id"] == src_id
+    assert reg["metadata"]["trim_job_id"] == job_id
+    assert reg.get("cover_path", "").startswith("covers/")
+    assert (tmp_path / reg["storage_path"]).is_file()
+    assert (tmp_path / reg["cover_path"]).is_file()
+    assert job_updates[0][1]["status"] == "running"
+    assert job_updates[-1][1]["status"] == "completed"
+    assert job_updates[-1][1]["new_media_id"] == new_id
+    # Original file still intact.
+    assert src.stat().st_size == orig_size
+    assert ffmpeg_ops.sha256_file(src) == orig_hash
+
+
+
 
 
 

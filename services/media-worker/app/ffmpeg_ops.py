@@ -861,3 +861,72 @@ def extract_recording_snapshots(
 
     selected.sort(key=lambda c: c["timestamp_seconds"])
     return selected
+
+
+def trim_media_lossless(
+    src_path: Path,
+    output_path: Path,
+    start_sec: float,
+    end_sec: float,
+    timeout: Optional[int] = None,
+) -> Path:
+    """Losslessly extract [start_sec, end_sec] from a local video via FFmpeg stream copy."""
+    if not src_path.is_file():
+        raise FileNotFoundError(f"source video missing: {src_path}")
+    if (
+        not math.isfinite(start_sec)
+        or not math.isfinite(end_sec)
+        or start_sec < 0
+        or end_sec <= start_sec
+    ):
+        raise ValueError("invalid trim range")
+
+    effective_timeout = timeout if timeout is not None else _env_timeout("FFMPEG_TRIM_TIMEOUT_SECONDS", 1800, 30)
+    out_ext = output_path.suffix.lower()
+    is_mp4_family = out_ext in (".mp4", ".m4v", ".mov")
+
+    def _run_trim(use_aac_bsf: bool) -> subprocess.CompletedProcess[str]:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-ss",
+            f"{start_sec:.3f}",
+            "-to",
+            f"{end_sec:.3f}",
+            "-i",
+            str(src_path),
+            "-map",
+            "0:v?",
+            "-map",
+            "0:a?",
+            "-c",
+            "copy",
+            "-avoid_negative_ts",
+            "make_zero",
+        ]
+        if is_mp4_family and use_aac_bsf:
+            cmd.extend(["-bsf:a", "aac_adtstoasc"])
+        if is_mp4_family:
+            cmd.extend(["-movflags", "+faststart"])
+        cmd.append(str(output_path))
+        return _run_capped(cmd, timeout=effective_timeout)
+
+    try:
+        proc = _run_trim(use_aac_bsf=False)
+        if is_mp4_family and proc.returncode != 0 and "aac_adtstoasc" in (proc.stderr or ""):
+            proc = _run_trim(use_aac_bsf=True)
+        if proc.returncode != 0:
+            output_path.unlink(missing_ok=True)
+            raise RuntimeError(f"ffmpeg trim failed: {(proc.stderr or '').strip()[:400]}")
+        if not output_path.exists() or output_path.stat().st_size == 0:
+            output_path.unlink(missing_ok=True)
+            raise RuntimeError("ffmpeg trim produced an empty output file")
+        return output_path
+    except Exception:
+        output_path.unlink(missing_ok=True)
+        raise

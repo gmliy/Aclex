@@ -1148,6 +1148,9 @@ func (s *Server) InternalRegisterMediaFile(w http.ResponseWriter, r *http.Reques
 			{"author_id", 128},
 			{"author_avatar", 1024},
 			{"recording_session_id", 64},
+			{"stream_title", 300},
+			{"trimmed_from_media_id", 64},
+			{"trim_job_id", 64},
 		} {
 			if rawVal, ok := req.Metadata[k.key].(string); ok {
 				if trimmed := truncateRunes(strings.TrimSpace(rawVal), k.max); trimmed != "" {
@@ -1160,8 +1163,10 @@ func (s *Server) InternalRegisterMediaFile(w http.ResponseWriter, r *http.Reques
 				cleanMeta[numKey] = int(rawNum)
 			}
 		}
-		if rawSec, ok := req.Metadata["captured_at_seconds"].(float64); ok && !math.IsNaN(rawSec) && !math.IsInf(rawSec, 0) && rawSec >= 0 {
-			cleanMeta["captured_at_seconds"] = math.Round(rawSec*10) / 10
+		for _, secKey := range []string{"captured_at_seconds", "trim_start_sec", "trim_end_sec"} {
+			if rawSec, ok := req.Metadata[secKey].(float64); ok && !math.IsNaN(rawSec) && !math.IsInf(rawSec, 0) && rawSec >= 0 {
+				cleanMeta[secKey] = math.Round(rawSec*10) / 10
+			}
 		}
 		if len(cleanMeta) > 0 {
 			if b, mErr := json.Marshal(cleanMeta); mErr == nil {

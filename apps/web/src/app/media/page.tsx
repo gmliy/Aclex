@@ -101,6 +101,9 @@ interface MediaFile {
     author_id?: string;
     author_avatar?: string;
     stream_title?: string;
+    trimmed_from_media_id?: string;
+    trim_start_sec?: number;
+    trim_end_sec?: number;
     upload?: MediaUploadMeta;
     openlist?: MediaUploadMeta;
   } | null;
@@ -113,12 +116,15 @@ function resolveMediaHeading(
   const rawTitle = (file.title || "").trim();
   const isRecording = file.source_type === "recording" || file.media_type === "recording";
   const isSnapshot = file.source_type === "recording_snapshot";
+  const isTrimmedClip = Boolean(file.metadata?.trimmed_from_media_id);
 
-  // Live recordings and their auto snapshots only display the streamer username.
+  // Live recordings and their auto snapshots only display the streamer username,
+  // except trimmed highlight clips which also show their clip title underneath.
   if (isRecording || isSnapshot) {
+    const sameAsAuthor = Boolean(rawTitle && author && rawTitle.toLowerCase() === author.toLowerCase());
     return {
       author: author || rawTitle,
-      title: "",
+      title: isRecording && isTrimmedClip && !sameAsAuthor ? rawTitle : "",
       isRecording,
       isSnapshot,
     };
@@ -1946,6 +1952,7 @@ export default function MediaLibraryPage() {
                     fileName: f.file_name,
                     mediaType: f.media_type,
                     fileSizeBytes: f.file_size_bytes,
+                    durationSeconds: f.duration_seconds,
                   });
                 return (
                   <div
@@ -2098,6 +2105,7 @@ export default function MediaLibraryPage() {
                               fileName: f.file_name,
                               mediaType: f.media_type,
                               fileSizeBytes: f.file_size_bytes,
+                              durationSeconds: f.duration_seconds,
                             })
                           }
                         />
@@ -2151,6 +2159,7 @@ export default function MediaLibraryPage() {
                             fileName: f.file_name,
                             mediaType: f.media_type,
                             fileSizeBytes: f.file_size_bytes,
+                            durationSeconds: f.duration_seconds,
                           })
                         }
                         aria-label={t(`播放或预览 ${f.file_name}`, `Play or preview ${f.file_name}`)}
@@ -2251,6 +2260,7 @@ export default function MediaLibraryPage() {
                                     fileName: f.file_name,
                                     mediaType: f.media_type,
                                     fileSizeBytes: f.file_size_bytes,
+                                    durationSeconds: f.duration_seconds,
                                   })
                                 }
                               />
@@ -2290,6 +2300,7 @@ export default function MediaLibraryPage() {
                                 fileName: f.file_name,
                                 mediaType: f.media_type,
                                 fileSizeBytes: f.file_size_bytes,
+                                durationSeconds: f.duration_seconds,
                               })
                             }
                             aria-label={t(`播放或预览 ${f.file_name}`, `Play or preview ${f.file_name}`)}
@@ -2362,7 +2373,29 @@ export default function MediaLibraryPage() {
         </CardContent>
       </Card>
 
-      <MediaPlayerModal item={previewItem} onClose={() => setPreviewItem(null)} />
+      {(() => {
+        const idx = previewItem ? files.findIndex((f) => f.id === previewItem.id) : -1;
+        const toPreview = (f: MediaFile): MediaPreviewItem => ({
+          id: f.id,
+          title: f.title,
+          fileName: f.file_name,
+          mediaType: f.media_type,
+          fileSizeBytes: f.file_size_bytes,
+          durationSeconds: f.duration_seconds,
+        });
+        return (
+          <MediaPlayerModal
+            item={previewItem}
+            onClose={() => setPreviewItem(null)}
+            hasPrev={idx > 0}
+            hasNext={idx >= 0 && idx < files.length - 1}
+            onPrev={idx > 0 ? () => setPreviewItem(toPreview(files[idx - 1])) : undefined}
+            onNext={idx >= 0 && idx < files.length - 1 ? () => setPreviewItem(toPreview(files[idx + 1])) : undefined}
+            onMediaMutated={() => void loadRef.current(true)}
+            onSelectMedia={(next) => setPreviewItem(next)}
+          />
+        );
+      })()}
 
       <StreamerImageGalleryModal
         group={activeImageGroup}

@@ -1,7 +1,7 @@
 .PHONY: help build test web-build up down logs migrate health clean
 
 help:
-	@echo "Aclex v0.4.0 Makefile"
+	@echo "Aclex v0.4.1 Makefile"
 	@echo "  make build     - Build Go binaries (api, recorder)"
 	@echo "  make test      - Run Go and Python unit tests"
 	@echo "  make web-build - Install, typecheck, and build web console"
